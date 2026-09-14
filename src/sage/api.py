@@ -473,6 +473,31 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
     if req.intent_correction:
         await asyncio.to_thread(record_intent_correction, conv_id, req.intent_correction)
 
+    # 汇集本轮已流式输出的 agent 文本。
+    # 定义在事件生成器与主消费循环共用的外层作用域（两处协程共享闭包变量），
+    # 使「用户中途断开」时也能在 finally 里把已产生的部分回复落库。
+    assistant_text_parts: list[str] = []
+    _assistant_persisted = False
+
+    def _persist_assistant():
+        """将本轮回复持久化（正常收尾 / 异常 / 用户中断 三态共用，失败不影响主流程）
+
+        用 _assistant_persisted 标志保证同一轮最多落库一次
+        （done 事件、异常分支、中断分支、finally 兜底可能多路径触发，均不重复写库）。
+        """
+        nonlocal _assistant_persisted
+        if _assistant_persisted:
+            return
+        text = "".join(assistant_text_parts).strip()
+        if text:
+            # 兜底规整：修复个别 LLM 把回复按 token 打散成逐词竖排的畸形输出
+            text = _normalize_vertical_text(text)
+            try:
+                get_store().add_message(conversation_id=conv_id, role="assistant", content=text)
+            except Exception as e:
+                logger.warning("持久化回复消息失败 (conversation_id=%s): %s", conv_id, e)
+        _assistant_persisted = True
+
     async def event_stream():
         """实际的事件生成器，由 producer task 驱动"""
         # 并发保护：同一会话已有请求在处理中 → busy 提示，避免上下文互相污染
@@ -482,20 +507,6 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
             yield ("done", None)
             return
         _conv_busy.add(conv_id)
-
-        assistant_text_parts: list[str] = []
-
-        def _persist_assistant():
-            """将本轮完整回复持久化（失败不影响主流程）"""
-            text = "".join(assistant_text_parts).strip()
-            if not text:
-                return
-            # 兜底规整：修复个别 LLM 把回复按 token 打散成逐词竖排的畸形输出
-            text = _normalize_vertical_text(text)
-            try:
-                get_store().add_message(conversation_id=conv_id, role="assistant", content=text)
-            except Exception as e:
-                logger.warning("持久化回复消息失败 (conversation_id=%s): %s", conv_id, e)
 
         try:
             async for event in orchestrator.collaborate(
@@ -585,6 +596,8 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
             # 用户中断：客户端断开连接时立即停止消费并取消后台 producer，
             # 终止后续 LLM/工具轮次，节省 token（不断开则正常继续）
             if await request.is_disconnected():
+                # 中断时先把已产生的部分回复落库，刷新页面后能看见 agent 已回答的内容
+                _persist_assistant()
                 break
             try:
                 item_type, item_data = await asyncio.wait_for(
@@ -611,6 +624,10 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
                 await producer_task
             except (asyncio.CancelledError, Exception):
                 pass
+        # 兜底：无论以何种路径收尾（done / 异常 / 中断 / 外层取消），
+        # 只要存在已产生的回复且尚未落库，就保存下来（_persist_assistant 内部幂等去重）。
+        # cancel 并 await producer_task 完成后，本轮文本已稳定，读取无竞态。
+        _persist_assistant()
         _conv_busy.discard(conv_id)
 
 
