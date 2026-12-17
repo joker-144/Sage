@@ -36,13 +36,6 @@ def clean_project(papers_dir: Path) -> dict:
         outline = payload.get("outline") or []
         material = payload.get("material") or {}
 
-        # ── 第一步：从素材恢复被覆盖成空白的标准章节 ──
-        # 整理汇报员改写章题时，曾用"（原"第1章 绪论"，仅改章题…）"这类
-        # 工作说明整体覆盖了「引言/相关工作/…」的正文，导致这些章节变空。
-        # 素材（material.draft）里仍保留完整原文，这里据此回填。
-        restored = _restore_empty_sections_from_material(outline, material)
-        stats["restored"] = restored
-
         cleaned_outline = []
         for sec in outline:
             key = str(sec.get("key", ""))
@@ -85,6 +78,20 @@ def clean_project(papers_dir: Path) -> dict:
             sec["content"] = new_content
             cleaned_outline.append(sec)
 
+        # ── 第二步：从素材回填被工作说明覆盖成空白的标准章节 ──
+        # 整理汇报员改写章题时，曾用"（原"第1章 绪论"，仅改章题…）"这类
+        # 工作说明整体覆盖了「引言/相关工作/…」的正文，导致这些章节变空。
+        # 素材（material.draft）里仍保留完整原文，这里据此回填。
+        # 必须在净化之后执行——净化后空章节才暴露出来。
+        restored = _restore_empty_sections_from_material(cleaned_outline, material)
+        stats["restored"] = restored
+
+        # ── 第三步：从素材补回完全缺失的章节 ──
+        # 修订员改写章题时会覆盖部分章节（如 5.1—5.4 未落盘），
+        # 素材（material.draft）里仍保留完整原文，这里按标题补回。
+        restored_missing = _restore_missing_sections_from_material(cleaned_outline, material)
+        stats["restored_missing"] = restored_missing
+
         payload["outline"] = cleaned_outline
 
         # 备份后写回
@@ -110,18 +117,13 @@ def clean_project(papers_dir: Path) -> dict:
     return stats
 
 
-def _restore_empty_sections_from_material(outline: list[dict], material: dict) -> int:
-    """用素材原文回填被覆盖成空白的章节，返回回填数量。
-
-    场景：整理汇报员改写章题时用工作说明整体覆盖了「引言/相关工作/…」正文，
-    素材（material.draft）里仍保留完整原文，这里按标题匹配回填。
-    """
+def _material_sections(material: dict) -> dict[str, str]:
+    """解析素材为 {标题: 正文}，标题同时登记去编号形式。"""
     source = material.get("draft") or ""
     if not source:
-        return 0
+        return {}
     normalized = normalize_paper_text(source)
 
-    # 解析素材为 {标题: 正文}
     import re
     blocks = re.split(r"(?m)^(#{2,4})\s+(.+?)\s*$", normalized)
     src_map: dict[str, str] = {}
@@ -136,6 +138,64 @@ def _restore_empty_sections_from_material(outline: list[dict], material: dict) -
             stripped = re.sub(r"^第\s*[一二三四五六七八九十\d]+\s*章\s*", "", title)
             if stripped and stripped != title:
                 src_map.setdefault(stripped, body)
+    return src_map
+
+
+def _restore_missing_sections_from_material(outline: list[dict], material: dict) -> int:
+    """从素材补回 outline 中完全缺失的章节（如 5.1—5.4 未落盘）。
+
+    仅补「outline 里完全没有的编号型章节」（如 "5.1 消费结构差异的形成原因"），
+    不动已存在的章节，避免覆盖用户后续编辑的内容。
+
+    Returns: 补回的章节数。
+    """
+    src_map = _material_sections(material)
+    if not src_map:
+        return 0
+
+    import re
+
+    def _core(title: str) -> str:
+        t = re.sub(r"^第\s*[一二三四五六七八九十\d]+\s*章\s*", "", title or "")
+        t = re.sub(r"^\d+(?:\.\d+)*\s*[.、．\s]\s*", "", t)
+        return t.strip()
+
+    existing = {_core(s.get("title", "")) for s in outline}
+    existing_keys = {s.get("key") for s in outline}
+    restored = 0
+    for title, body in src_map.items():
+        core = _core(title)
+        if not core or core in existing:
+            continue
+        # 只补编号型章节（N.M / N.M.K），不补普通段落标题
+        if not re.match(r"^\d+(?:\.\d+)+", title):
+            continue
+        key = re.sub(r"[^a-zA-Z0-9_一-鿿]+", "_", title).strip("_")
+        if not key or key in existing_keys:
+            continue
+        outline.append({
+            "key": key,
+            "title": title,
+            "target_words": 0,
+            "content": strip_meta_comments(body),
+        })
+        existing.add(core)
+        existing_keys.add(key)
+        restored += 1
+    return restored
+
+
+def _restore_empty_sections_from_material(outline: list[dict], material: dict) -> int:
+    """用素材原文回填被覆盖成空白的章节，返回回填数量。
+
+    场景：整理汇报员改写章题时用工作说明整体覆盖了「引言/相关工作/…」正文，
+    素材（material.draft）里仍保留完整原文，这里按标题匹配回填。
+    """
+    src_map = _material_sections(material)
+    if not src_map:
+        return 0
+
+    import re
 
     restored = 0
     for sec in outline:

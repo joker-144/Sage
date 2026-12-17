@@ -814,12 +814,85 @@ class ExportDocxRequest(BaseModel):
     conversation_id: Optional[str] = Field(None, description="要导出的对话草稿 ID；缺省回退工作区旧稿")
 
 
+@app.get("/api/review/full-text")
+async def review_full_text(conversation_id: Optional[str] = None):
+    """完整版论文 — 返回整篇论文的章节结构（含层级）与纯 markdown 正文
+
+    供「成稿审阅」页面的「完整版」视图使用：一次取回全文，前端无需再拼接，
+    也保证页面展示与 Word 导出用的是同一份内容（同一套过滤与归一化规则）。
+    """
+    project = _review_project(conversation_id)
+    try:
+        project.load()
+    except Exception as e:
+        logger.warning("完整版论文加载失败: %s", e)
+
+    sections = project.full_text_sections()
+    return {
+        "conversation_id": conversation_id,
+        "total_words": sum(s["word_count"] for s in sections),
+        "section_count": len(sections),
+        "sections": sections,
+        "markdown": _full_text_markdown(sections),
+    }
+
+
+def _full_text_markdown(sections: list[dict]) -> str:
+    """把章节列表拼为完整 markdown（章=##、节=###、小节=####）。
+
+    与 read_draft() 的标题层级约定保持一致：论文章节统一从 `##` 起，
+    使 Word 导出时章/节/小节分别落到 Word 的 1/2/3 级标题。
+    """
+    parts: list[str] = []
+    # 按父子关系计算相对深度：章=1、节=2、小节=3…
+    # 直接用 level 会把 4.1.1（小节）与 4.1（节）压成同一层级。
+    depth_by_key = _section_depths(sections)
+    for s in sections:
+        title = str(s.get("title") or "").strip()
+        content = str(s.get("content") or "").strip()
+        if not content:
+            continue
+        depth = depth_by_key.get(s.get("key"), 1)
+        hashes = "#" * min(depth + 1, 6)
+        parts.append(f"{hashes} {title}\n\n{content}")
+    return "\n\n".join(parts)
+
+
+def _section_depths(sections: list[dict]) -> dict[str, int]:
+    """按 parent 关系算出每个章节相对顶层的深度（顶层章=1，其下节=2…）。"""
+    by_key = {s.get("key"): s for s in sections if s.get("key")}
+    depths: dict[str, int] = {}
+
+    def _depth(node: dict, seen: set) -> int:
+        key = node.get("key")
+        if key in depths:
+            return depths[key]
+        if key in seen:  # 防御性：避免环形 parent 引用导致死循环
+            return 1
+        seen.add(key)
+        parent_key = node.get("parent")
+        parent = by_key.get(parent_key) if parent_key else None
+        if parent is not None and parent.get("key") != key:
+            d = _depth(parent, seen) + 1
+        else:
+            d = 1
+        depths[key] = d
+        return d
+
+    for s in sections:
+        _depth(s, set())
+    return depths
+
+
 @app.post("/api/review/export-docx")
 async def review_export_docx(req: ExportDocxRequest):
     """导出 Word — 把成稿审阅的全部有效章节按大纲顺序拼接后转 .docx
 
     与前端成稿审阅的归并规则保持一致：跳过 `_preamble` 与纯数字标题章节，
     其内容并入首个有效章节；导出内容 = 左侧所有完整章节正文，而非右侧单章。
+
+    章节层级（章/节/小节）由 full_text_sections() 判定，与「完整版」视图
+    渲染同一份内容，保证页面所见即导出所得。
     """
     import re as _re
     import tempfile
@@ -832,11 +905,13 @@ async def review_export_docx(req: ExportDocxRequest):
     except Exception as e:
         logger.warning("导出草稿加载失败: %s", e)
 
-    tree = list(project.review_tree() or [])
+    # 完整版章节（含层级）——与「完整版」视图同源
+    sections = project.full_text_sections()
+
     # 归并无意义章节：与前端 loadDraft 一致
     useful: list[dict] = []
     carry = ""
-    for s in tree:
+    for s in sections:
         title = str(s.get("title") or "").strip()
         if s.get("key") == "_preamble" or _re.fullmatch(r"\d+", title):
             if s.get("content"):
@@ -849,11 +924,7 @@ async def review_export_docx(req: ExportDocxRequest):
     if not useful:
         raise HTTPException(status_code=404, detail="当前工作区还没有可导出的论文草稿")
 
-    parts: list[str] = []
-    for s in useful:
-        c = s.get("content") or ""
-        parts.append((f"## {title}\n\n{c}" if (title := str(s.get("title") or "").strip()) else c))
-    draft = "\n\n".join(parts)
+    draft = _full_text_markdown(useful)
 
     # 文件名：优先取首章标题或成稿文件名，兜底「论文成稿」
     stem = Path(project._draft_path).stem

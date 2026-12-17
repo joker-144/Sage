@@ -1,5 +1,7 @@
 <script setup>
 import { ref, reactive, onMounted, computed } from 'vue'
+import FullPaperNode from './FullPaperNode.vue'
+import FullPaperToc from './FullPaperToc.vue'
 
 const props = defineProps({
   conversationId: { type: String, default: null },
@@ -16,6 +18,40 @@ const activeKey = ref('')
 const busy = ref(false)
 const notice = ref('')
 const exportBusy = ref(false)
+
+// ── 视图模式：章节审阅 / 完整版论文 ──
+const viewMode = ref('section')      // 'section' | 'full'
+const fullSections = ref([])         // 完整版章节（含 level / parent）
+const fullLoading = ref(false)
+const fullError = ref('')
+const fullTotalWords = ref(0)
+const fullExportBusy = ref(false)
+
+// 完整版：章 → 节 → 小节 的多层树形结构
+// 后端已按论文顺序（摘要→引言→…→结论→参考文献，章内含其节）返回，
+// 这里只做父子挂接，不再重新排序，避免打乱论文的章节次序。
+const fullTree = computed(() => {
+  const all = fullSections.value || []
+  const byKey = new Map(all.map(s => [s.key, s]))
+  const children = new Map()
+  const childKeys = new Set()
+  for (const s of all) {
+    const p = s.parent
+    if (p && byKey.has(p) && p !== s.key) {
+      if (!children.has(p)) children.set(p, [])
+      children.get(p).push(s)
+      childKeys.add(s.key)
+    }
+  }
+  // 递归构建子树，保持后端给定的顺序
+  const build = (node) => ({
+    ...node,
+    children: (children.get(node.key) || []).map(build),
+  })
+  // 顶层：没有父级、也不是任何节点的子级
+  const roots = all.filter(s => !s.parent || !byKey.has(s.parent) || !childKeys.has(s.key))
+  return roots.map(build)
+})
 
 // 每个章节的本地操作状态
 const opState = reactive({})  // key -> { outputs: [], detectIssues: [], aiBusy, detectBusy, dataInputs: [], revising, editing }
@@ -112,6 +148,73 @@ function withConv(payload) {
     return { ...payload, conversation_id: props.conversationId }
   }
   return payload
+}
+
+// ── 完整版论文 ──
+async function loadFullText() {
+  fullLoading.value = true
+  fullError.value = ''
+  try {
+    const params = new URLSearchParams()
+    if (props.conversationId) params.set('conversation_id', props.conversationId)
+    const res = await fetch(`/api/review/full-text?${params.toString()}`, { signal: AbortSignal.timeout(15000) })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const data = await res.json()
+    fullSections.value = data.sections || []
+    fullTotalWords.value = data.total_words || 0
+  } catch (e) {
+    fullError.value = '加载完整版论文失败: ' + e.message
+  } finally {
+    fullLoading.value = false
+  }
+}
+
+function switchView(mode) {
+  if (viewMode.value === mode) return
+  viewMode.value = mode
+  if (mode === 'full' && !fullSections.value.length) loadFullText()
+}
+
+// 完整版一键导出 Word —— 与页面展示同源（后端按同一套章节层级拼接）
+async function exportFullDocx() {
+  fullExportBusy.value = true
+  notice.value = ''
+  try {
+    const res = await fetch('/api/review/export-docx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(withConv({})),
+      signal: AbortSignal.timeout(60000),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      throw new Error(err.detail || `HTTP ${res.status}`)
+    }
+    const blob = await res.blob()
+    const cd = res.headers.get('Content-Disposition') || ''
+    // 优先取 filename*= 的 UTF-8 中文名；兜底用成稿文件名
+    const star = /filename\*=UTF-8''([^;]+)/i.exec(cd)
+    const plain = /filename="?([^";]+)"?/i.exec(cd)
+    let name = plain ? decodeURIComponent(plain[1] || '') : ''
+    const starName = star ? decodeURIComponent(star[1] || '') : ''
+    if (starName) name = starName
+    if (!/\.docx$/i.test(name)) name += '.docx'
+    if (!name || name === '.docx') name = (draftPath.value.split('/').pop() || '成稿').replace(/\.md$/i, '') + '.docx'
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    notice.value = '已导出完整版 Word 文档'
+    setTimeout(() => (notice.value = ''), 2500)
+  } catch (e) {
+    notice.value = '导出失败: ' + e.message
+  } finally {
+    fullExportBusy.value = false
+  }
 }
 
 // ── 导出 Word ──
@@ -498,6 +601,26 @@ function renderMarkdown(text) {
       out.push('<blockquote>' + renderInline(escHtml(buf.join(' '))) + '</blockquote>')
       continue
     }
+    // 管道表格：当前行含 | 且下一行是分隔行（|---|---）
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1].trim())) {
+      flushPara()
+      const headers = splitTableRow(line)
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !isTableSep(lines[i].trim())) {
+        rows.push(splitTableRow(lines[i].trim()))
+        i++
+      }
+      let html = '<table><thead><tr>'
+      html += headers.map(h => '<th>' + renderInline(escHtml(h)) + '</th>').join('')
+      html += '</tr></thead><tbody>'
+      for (const r of rows) {
+        html += '<tr>' + r.map(c => '<td>' + renderInline(escHtml(c)) + '</td>').join('') + '</tr>'
+      }
+      html += '</tbody></table>'
+      out.push(html)
+      continue
+    }
     // 空行 → 段落结束
     if (!line) { flushPara(); i++; continue }
     // 普通行 → 累积为段落（多行用 <br/> 拼接，保证横向排版）
@@ -511,6 +634,29 @@ function renderMarkdown(text) {
 // HTML 转义（先转义再应用行内样式，防 XSS）
 function escHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+// markdown 表格分隔行判定：|---|---|
+function isTableSep(line) {
+  if (!line || !line.includes('|')) return false
+  const cells = splitTableRow(line)
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c))
+}
+
+// 拆分表格行（去掉首尾竖线，按 | 分列）
+function splitTableRow(line) {
+  let s = String(line).trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|')) s = s.slice(0, -1)
+  const cells = []
+  let buf = ''
+  for (const ch of s) {
+    if (ch === '\\' && buf.endsWith('\\')) { buf += ch; continue }
+    if (ch === '|') { cells.push(buf.trim()); buf = ''; continue }
+    buf += ch
+  }
+  cells.push(buf.trim())
+  return cells
 }
 
 // 行内 markdown 渲染（输入应为已转义的字符串）
@@ -552,6 +698,18 @@ onMounted(() => {
           </p>
         </div>
         <div class="header-actions">
+          <div class="view-switch" role="tablist">
+            <button
+              class="switch-btn"
+              :class="{ active: viewMode === 'section' }"
+              @click="switchView('section')"
+            >章节审阅</button>
+            <button
+              class="switch-btn"
+              :class="{ active: viewMode === 'full' }"
+              @click="switchView('full')"
+            >完整版论文</button>
+          </div>
           <button
             class="action-btn btn-secondary"
             :class="{ active: showCitation }"
@@ -560,7 +718,8 @@ onMounted(() => {
           >{{ citationBusy ? '验证中…' : '引用验证' }}</button>
           <button class="action-btn btn-secondary" :class="{ active: showVersions }" @click="toggleVersions">版本历史</button>
           <button class="action-btn btn-secondary" @click="loadDraft">重新加载</button>
-          <button class="action-btn btn-primary" :disabled="exportBusy" @click="exportDocx">{{ exportBusy ? '导出中…' : '导出 Word' }}</button>
+          <button v-if="viewMode === 'section'" class="action-btn btn-primary" :disabled="exportBusy" @click="exportDocx">{{ exportBusy ? '导出中…' : '导出 Word' }}</button>
+          <button v-else class="action-btn btn-primary" :disabled="fullExportBusy" @click="exportFullDocx">{{ fullExportBusy ? '导出中…' : '导出完整版 Word' }}</button>
         </div>
       </div>
       <div v-if="notice" class="notice">{{ notice }}</div>
@@ -634,7 +793,7 @@ onMounted(() => {
       <p>当前工作区还没有可审阅的论文草稿。</p>
       <p class="muted">请先在对话中生成论文，再回到此处审阅；或在工作区上传/创建 paper.md。</p>
     </div>
-    <div v-else class="review-layout">
+    <div v-else-if="viewMode === 'section'" class="review-layout">
       <!-- 左：章节树 + 字数进度 -->
       <aside class="section-tree">
         <div class="tree-title">章节与字数进度</div>
@@ -744,6 +903,41 @@ onMounted(() => {
         </div>
         <div v-else class="draft-body" v-html="renderMarkdown(activeSection.content)"></div>
       </section>
+    </div>
+
+    <!-- ── 完整版论文视图 ── -->
+    <div v-if="viewMode === 'full' && sections.length" class="full-view">
+      <div v-if="fullLoading" class="empty-state">正在加载完整版论文…</div>
+      <div v-else-if="fullError" class="alert alert-error">{{ fullError }}</div>
+      <div v-else-if="!fullSections.length" class="empty-state">
+        <p>当前工作区还没有可展示的论文内容。</p>
+        <p class="muted">请先在对话中生成论文，再回到此处查看完整版。</p>
+      </div>
+      <template v-else>
+        <div class="full-toolbar">
+          <div class="full-meta">
+            <span class="full-count">共 {{ fullTree.length }} 章</span>
+            <span class="full-dot">·</span>
+            <span>全文 {{ fmtWord(fullTotalWords) }} 字</span>
+          </div>
+          <button class="action-btn btn-primary" :disabled="fullExportBusy" @click="exportFullDocx">
+            {{ fullExportBusy ? '导出中…' : '一键导出 Word' }}
+          </button>
+        </div>
+
+        <!-- 目录 -->
+        <nav class="full-toc">
+          <div class="toc-title">目录</div>
+          <ul class="toc-list">
+            <FullPaperToc v-for="ch in fullTree" :key="ch.key" :node="ch" :depth="1" />
+          </ul>
+        </nav>
+
+        <!-- 正文 -->
+        <article class="full-paper">
+          <FullPaperNode v-for="ch in fullTree" :key="ch.key" :node="ch" :depth="1" :render="renderMarkdown" />
+        </article>
+      </template>
     </div>
   </div>
 </template>
@@ -937,4 +1131,56 @@ onMounted(() => {
 .draft-body :deep(em), .revise-preview :deep(em) { font-style: italic; }
 .draft-body :deep(.cite-mark), .revise-preview :deep(.cite-mark) { color: var(--accent); font-weight: 600; }
 .draft-body :deep(.data-mark), .revise-preview :deep(.data-mark) { background: rgba(245, 158, 11, 0.18); color: #f59e0b; font-weight: 600; padding: 1px 5px; border-radius: var(--radius-xs); }
+
+/* ── 视图切换（章节审阅 / 完整版论文） ── */
+.view-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  background: var(--bg-soft); border: 1px solid var(--border);
+  border-radius: var(--radius-md); margin-right: 4px;
+}
+.switch-btn {
+  padding: 5px 12px; border: none; border-radius: var(--radius-sm);
+  background: transparent; color: var(--text-muted); font-size: 12.5px;
+  font-weight: 550; cursor: pointer; white-space: nowrap;
+  transition: all var(--transition);
+}
+.switch-btn:hover { color: var(--text-primary); }
+.switch-btn.active {
+  background: var(--bg-surface); color: var(--accent); font-weight: 650;
+  box-shadow: var(--shadow-xs);
+}
+
+/* ── 完整版论文 ── */
+.full-view { margin-top: 4px; }
+.full-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 12px 16px; margin-bottom: 18px;
+  background: var(--bg-surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-xs);
+}
+.full-meta {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--text-secondary);
+}
+.full-count { font-weight: 650; color: var(--text-primary); }
+.full-dot { color: var(--text-faint); }
+
+/* 目录 */
+.full-toc {
+  padding: 18px 22px; margin-bottom: 22px;
+  background: var(--bg-surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-xs);
+}
+.toc-title {
+  font-size: 12px; font-weight: 700; color: var(--text-faint);
+  letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 10px;
+}
+.toc-list { list-style: none; }
+
+/* 正文：论文字体与排版 */
+.full-paper {
+  background: var(--bg-surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-sm);
+  padding: 44px 56px 56px;
+}
 </style>

@@ -102,12 +102,22 @@ for _type_outline in OUTLINES_BY_TYPE.values():
 
 # 过程性/元信息章节标题特征词：整理汇报员在整合时输出的「整合说明/交付说明/
 # 成稿结构核查/合规要点/与旧版差异」等叙述不属于论文正文，审阅与导出时据此过滤。
+#
+# 注意：「差异」「记录」「说明」等词单独出现时极易误伤正常论文章节
+# （如「消费结构差异的形成原因」「实验记录」「结果说明」），
+# 因此这类宽泛词必须带上下文限定语（如"与旧版差异""修改说明"）才算命中；
+# 只有明确的过程性短语才直接匹配。
 _PROCEDURAL_TITLE_RE = re.compile(
-    r"(说明|核查|要点|差异|记录|汇报|清单|附注|备注|元数据|整合说明|工作日志|流程"
+    # 带上下文限定语的宽泛词
+    r"(与旧版差异|新旧差异|版本差异|修订记录|修改记录|变更记录|差异说明"
+    r"|记录说明|说明与|附注说明|整合说明|工作日志|流程说明|核查要点|合规要点"
+    r"|结构核查|成稿核查|质量核查|自查结果|核查结论|核查报告"
+    r"|交付说明|成稿说明|写作说明|修改说明|修订说明|审校报告|审校意见|审阅意见"
+    r"|附录说明|图表清单|图表目录"
+    # 明确的过程性短语
     r"|本阶段总结|本轮总结|阶段总结|需要修改|待修改|修改建议|修改的章节"
     r"|遗留风险|风险与下一步|下一步建议|后续建议|待办|待确认|存疑|尚待|遗留问题"
-    r"|交付说明|成稿说明|写作说明|修改说明|修订说明|审校报告|审校意见|审阅意见"
-    r"|致谢与声明|致谢|声明|附录说明|图表清单|图表目录)"
+    r"|致谢与声明)"
 )
 
 # 过程性章节的"强信号"：标题以这些词开头/结尾时，几乎必然是工作说明而非正文。
@@ -118,6 +128,10 @@ _STRONG_PROCEDURAL_RE = re.compile(
     r"|后续建议|待办|待确认|存疑|尚待|遗留问题|交付说明|成稿说明|写作说明"
     r"|修改说明|修订说明|审校报告|审校意见|审阅意见|图表清单|图表目录)"
 )
+
+# 不参与「第 N 章」编号的独立章节：摘要置于正文之前，结论/参考文献置于之后，
+# 它们不是「1.x / 2.x …」编号章节的父级。
+_NON_NUMBERED_CHAPTER_KEYS = {"abstract", "conclusion", "references"}
 
 # 角色产出 → 素材 key（全文保存，供下游 worker 读取）
 ROLE_MATERIAL_KEY = {
@@ -423,6 +437,187 @@ class PaperProject:
             self.outline.append(PaperSection(key=key, title=title, content=""))
 
     # ── 全文与成稿 ──
+
+    def full_text_sections(self) -> list[dict]:
+        """返回带层级信息的完整论文章节列表（供「完整版论文」视图使用）。
+
+        与 review_tree() 一样只含论文正文，但额外给出每个章节的 level
+        （1=章，2=节，3=小节）与 parent（所属章的 key），便于前端按论文章节
+        层级渲染整篇论文，并把「1.1 研究背景」这类节归到「引言」章之下。
+
+        层级判定依据标题编号：
+          - 「第N章 X」「N. X」      → level 1（章）
+          - 「N.M X」「N.M.K X」    → level 2 / 3（节 / 小节）
+          - 其余（摘要/参考文献等）  → level 1（独立成章）
+
+        Returns:
+            [{"key","title","content","level","parent","word_count"}]
+        """
+        raw: list[dict] = []
+        for sec in self.outline:
+            if self._is_non_academic_section(sec):
+                continue
+            content = normalize_paper_text(sec.content or "")
+            content = strip_meta_comments(content)
+            title = sec.title
+            if is_meaningless_title(title) and content:
+                title, content = self._repair_fragmented_title(title, content)
+            if not title.strip():
+                continue
+            raw.append({
+                "key": sec.key,
+                "title": title.strip(),
+                "content": content,
+                "level": self._section_level(title),
+                "word_count": len(content),
+            })
+
+        # 先去重（竖排修复可能产生同名副本，如「讨论」与「第5章 讨论」），
+        # 再归组——否则去重替换会丢失 parent，导致子节脱离所属章。
+        deduped = self._dedupe_chapters(raw)
+
+        # 章节归组：把「1.1 / 1.2 …」这类节挂到对应的章（引言/相关工作/…）之下。
+        # 依据：节的编号首段（N）→ 大纲中第 N 个正文章节。
+        parents = self._assign_parents(deduped)
+        for item in deduped:
+            item["parent"] = parents.get(item["key"])
+        return deduped
+
+    def _dedupe_chapters(self, sections: list[dict]) -> list[dict]:
+        """合并重复章节：竖排修复可能产生同名副本（如「讨论」与「第5章 讨论」）。
+
+        判定：标题去掉「第N章」「N.」等编号前缀后同名，且正文内容相同或其一为空
+        ——视为同一章的重复记录，保留正文更完整的一份。
+        """
+        def _core(title: str) -> str:
+            t = re.sub(r"^第\s*[一二三四五六七八九十\d]+\s*章\s*", "", title or "")
+            t = re.sub(r"^\d+(?:\.\d+)*\s*[.、．\s]\s*", "", t)
+            return t.strip()
+
+        by_core: dict[str, dict] = {}
+        out: list[dict] = []
+        for item in sections:
+            c = _core(item["title"])
+            if not c:
+                out.append(item)
+                continue
+            prev = by_core.get(c)
+            if prev is None:
+                by_core[c] = item
+                out.append(item)
+                continue
+            # 同名：保留正文更长的一份，短的并入长的
+            if len(item["content"]) > len(prev["content"]):
+                merged = prev["content"] + "\n\n" + item["content"]
+                item["content"] = merged
+                item["word_count"] = len(merged)
+                by_core[c] = item
+                # 用新章节替换列表中的旧章节，保持原有位置
+                idx = out.index(prev)
+                out[idx] = item
+            else:
+                # 内容完全相同 → 不重复拼接；否则把较短的一段并入
+                if item["content"] and item["content"] not in prev["content"]:
+                    merged = prev["content"] + "\n\n" + item["content"]
+                    prev["content"] = merged
+                    prev["word_count"] = len(merged)
+        return out
+
+    def _assign_parents(self, sections: list[dict]) -> dict[str, str]:
+        """为编号型章节（level>=2）找出所属章的 key。
+
+        以**编号**为主规则：节的编号首段 N（如 "1.1" 的 1）对应大纲中第 N 个
+        正文章（引言=1、相关工作=2、研究方法=3、实验与结果=4、讨论=5…）。
+        摘要/结论/参考文献等独立章不参与编号。
+
+        仅当编号超出大纲章节范围时，才用标题语义兜底匹配
+        （如大纲只有 3 章但出现「4.1 现状描述」，按"现状"归到实验与结果）。
+        """
+        # 大纲中的正文章（按顺序编号，从 1 开始）
+        # 摘要/结论/参考文献等独立成章，不参与「第 N 章」编号，
+        # 否则 1.1 会被错误地归到「摘要」之下。
+        chapters: list[dict] = []
+        for sec in self.outline:
+            if sec.key not in _STD_OUTLINE_KEYS:
+                continue
+            if (sec.target_words or 0) <= 0:
+                continue
+            if sec.key in _NON_NUMBERED_CHAPTER_KEYS:
+                continue
+            chapters.append({"key": sec.key, "title": sec.title or ""})
+        if not chapters:
+            return {}
+
+        # 标题语义 → 大纲章节 key（仅作编号越界时的兜底）
+        _SEMANTIC_RULES = [
+            (("研究背景", "问题提出", "研究意义", "研究内容", "论文结构", "技术路线"), "introduction"),
+            (("文献", "综述", "切入点", "述评"), "related_work"),
+            (("理论依据", "模型与步骤", "指标体系", "数据来源"), "methodology"),
+            (("现状描述", "预处理", "适用性", "公共因子", "因子旋转", "因子得分",
+              "聚类分档", "稳健性", "实证", "实验与结果"), "experiment"),
+            (("形成原因", "成因", "对策", "研究不足"), "discussion"),
+        ]
+
+        parents: dict[str, str] = {}
+        by_chapter_no: dict[int, list[dict]] = {}
+        for item in sections:
+            if item["level"] < 2:
+                continue
+            title = item["title"]
+            m = re.match(r"^(\d+)\s*\.", title)
+            if not m:
+                continue
+            chapter_no = int(m.group(1))
+
+            # 主规则：编号
+            parent_key = None
+            idx = chapter_no - 1
+            if 0 <= idx < len(chapters):
+                parent_key = chapters[idx]["key"]
+            else:
+                # 兜底：编号越界时按标题语义匹配
+                for keywords, target_key in _SEMANTIC_RULES:
+                    if any(k in title for k in keywords):
+                        if any(c["key"] == target_key for c in chapters):
+                            parent_key = target_key
+                            break
+
+            if parent_key and parent_key != item["key"]:
+                parents[item["key"]] = parent_key
+                by_chapter_no.setdefault(chapter_no, []).append(item)
+
+        # 再把 level>=3 的小节挂到同编号前缀的父节之下
+        # （如 "4.1.1" 挂到 "4.1" 之下，而不是直接挂到章）
+        for chapter_no, items in by_chapter_no.items():
+            level2 = [i for i in items if i["level"] == 2]
+            for item in items:
+                if item["level"] < 3:
+                    continue
+                m = re.match(r"^(\d+\.\d+)\s*\.", item["title"])
+                if not m:
+                    continue
+                prefix = m.group(1)
+                parent = next((p for p in level2 if p["title"].startswith(prefix)), None)
+                if parent and parent["key"] != item["key"]:
+                    parents[item["key"]] = parent["key"]
+        return parents
+
+    @staticmethod
+    def _section_level(title: str) -> int:
+        """按标题编号判定章节层级：1=章，2=节，3=小节。"""
+        t = (title or "").strip()
+        # 「第N章 X」→ 章
+        if re.match(r"^第\s*[一二三四五六七八九十\d]+\s*章", t):
+            return 1
+        # 「N.M.K X」→ 小节；「N.M X」→ 节
+        m = re.match(r"^(\d+(?:\.\d+)*)\s*[.、．\s]", t)
+        if m:
+            depth = m.group(1).count(".") + 1
+            return min(depth, 3)
+        # 「一、X」→ 章
+        if re.match(r"^[一二三四五六七八九十]{1,4}\s*[、.．]", t):
+            return 1
+        return 1
 
     def read_draft(self) -> str:
         """渲染当前完整草稿（大纲顺序 + 未匹配的附加章节）

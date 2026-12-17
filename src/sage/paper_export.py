@@ -86,7 +86,7 @@ def _iter_blocks(draft: str) -> list[tuple[str, object]]:
     """把 markdown 拆为 (kind, payload) 块。
 
     kind 与 payload:
-      h1/h2/h3      → str（标题文本）
+      h1/h2/h3/h4    → str（标题文本）
       para          → str（段落文本）
       bullet        → str（列表项文本）
       table         → dict(caption, headers, rows)
@@ -100,7 +100,7 @@ def _iter_blocks(draft: str) -> list[tuple[str, object]]:
         m = _HEADING_RE.match(line)
         if m:
             level = len(m.group(1))
-            kind = "h1" if level == 1 else ("h2" if level == 2 else "h3")
+            kind = f"h{min(level, 4)}"
             blocks.append((kind, m.group(2).strip()))
             i += 1
             continue
@@ -154,10 +154,15 @@ def to_latex(draft: str, title: str = "") -> str:
             in_list = False
 
     for kind, payload in _iter_blocks(draft):
-        if kind in ("h1", "h2", "h3"):
+        if kind in ("h1", "h2", "h3", "h4"):
             _close_list()
             heading = _escape_latex(str(payload))
-            cmd = {"h1": "\\section", "h2": "\\subsection"}.get(kind, "\\subsubsection")
+            cmd = {
+                "h1": "\\section",
+                "h2": "\\subsection",
+                "h3": "\\subsubsection",
+                "h4": "\\paragraph",
+            }.get(kind, "\\subsubsection")
             body.append(f"{cmd}{{{heading}}}")
         elif kind == "bullet":
             if not in_list:
@@ -226,7 +231,7 @@ def to_docx(draft: str, out_path) -> Path:
         ) from e
     doc = Document()
     for kind, payload in _iter_blocks(draft):
-        if kind in ("h1", "h2", "h3"):
+        if kind in ("h1", "h2", "h3", "h4"):
             doc.add_heading(str(payload), level=int(kind[1]))
         elif kind == "bullet":
             doc.add_paragraph(_inline_docx(str(payload)), style="List Bullet")
