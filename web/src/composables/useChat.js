@@ -683,6 +683,17 @@ export function useChat() {
         scrollToBottom()
         break
 
+      case 'text_replace':
+        // 流式结束后由后端推送规整过的完整正文，整体替换以消除逐词竖排。
+        // 保留协作模式下的角色标注前缀（`**[角色]** `），与 text 事件语义一致。
+        {
+          const prefixMatch = currentAssistant.content.match(/^\*\*\[[^\]]+\]\*\*\s*/)
+          const prefix = prefixMatch ? prefixMatch[0] : ''
+          currentAssistant.content = prefix + (data.content || '')
+        }
+        scrollToBottom()
+        break
+
       case 'collaborate':
         // 多智能体协作事件 — 展示协作进度
         {

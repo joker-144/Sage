@@ -651,7 +651,7 @@ class AgentOrchestrator:
                 tool_names.append(event.tool_name)
 
         if results:
-            return "\n".join(results)
+            return _join_stream_text(results)
         if tool_names:
             return f"[工具调用摘要] Worker 完成 {len(tool_names)} 次工具调用: {', '.join(tool_names[:10])}"
         return ""
@@ -1207,7 +1207,7 @@ class AgentOrchestrator:
                 results.append(event.content)
             elif event.type == "done":
                 self._accumulate_turn_tokens(event.tokens)
-        return "\n".join(results)
+        return _join_stream_text(results)
 
     async def _review_round(self) -> str:
         """LLM 审校核查员软复核：对当前全文草稿做一次验证，返回审校报告。
@@ -1229,7 +1229,7 @@ class AgentOrchestrator:
                 results.append(event.content)
             elif event.type == "done":
                 self._accumulate_turn_tokens(event.tokens)
-        return "\n".join(results)
+        return _join_stream_text(results)
 
     async def _generate_data_suggestions(self) -> str:
         """扫描【数据】占位，生成各位置的数据处理与来源建议报告。

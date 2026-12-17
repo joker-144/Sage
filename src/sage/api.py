@@ -357,6 +357,8 @@ async def chat_stream(req: ChatRequest, request: Request):
       - event: tool_start   工具调用开始
       - event: tool_result  工具执行结果
       - event: text         Agent 文本回复
+      - event: text_replace 流结束前推送的规整全文（整体替换 text 累积结果，
+                            用于消除 LLM 逐词换行导致的竖排）
       - event: reasoning    模型思考内容（reasoning_content，推理模型才有）
       - event: collaborate  多智能体协作事件（mode=writing 时）
       - event: error        错误
@@ -498,6 +500,13 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
                 logger.warning("持久化回复消息失败 (conversation_id=%s): %s", conv_id, e)
         _assistant_persisted = True
 
+    def _normalized_assistant_text() -> str:
+        """返回本轮回复的竖排规整结果（供前端整体替换显示）。"""
+        text = "".join(assistant_text_parts).strip()
+        if not text:
+            return ""
+        return _normalize_vertical_text(text)
+
     async def event_stream():
         """实际的事件生成器，由 producer task 驱动"""
         # 并发保护：同一会话已有请求在处理中 → busy 提示，避免上下文互相污染
@@ -566,11 +575,19 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
                     m = event.metadata or {}
                     yield ("event", f"event: intent_confirm_required\ndata: {json.dumps({'complexity': m.get('complexity'), 'role': m.get('role'), 'confidence': m.get('confidence'), 'reason': event.content, 'echo_message': m.get('echo_message', '')}, ensure_ascii=False)}\n\n")
                 elif event.type == "done":
+                    # 流式增量逐字到达，无法在过程中判断竖排；此处推送规整后的
+                    # 完整正文，前端整体替换显示，消除逐词竖排。
+                    _normalized = _normalized_assistant_text()
+                    if _normalized and _normalized != "".join(assistant_text_parts).strip():
+                        yield ("event", f"event: text_replace\ndata: {json.dumps({'content': _normalized}, ensure_ascii=False)}\n\n")
                     _persist_assistant()
                     yield ("event", f"event: done\ndata: {json.dumps({'conversation_id': conv_id, 'tokens': event.tokens or {}}, ensure_ascii=False)}\n\n")
                     yield ("done", None)
                     return
         except Exception as e:
+            _normalized = _normalized_assistant_text()
+            if _normalized and _normalized != "".join(assistant_text_parts).strip():
+                yield ("event", f"event: text_replace\ndata: {json.dumps({'content': _normalized}, ensure_ascii=False)}\n\n")
             _persist_assistant()
             yield ("event", f"event: error\ndata: {json.dumps({'content': str(e), 'conversation_id': conv_id}, ensure_ascii=False)}\n\n")
             yield ("event", f"event: done\ndata: {json.dumps({'conversation_id': conv_id}, ensure_ascii=False)}\n\n")
@@ -667,231 +684,12 @@ async def get_messages(conversation_id: str, limit: int = 100):
 def _normalize_vertical_text(text: str) -> str:
     """竖排文本规范化 — 防御性修复被按 token 打散成\"每行极短\"的回复。
 
-    成因：个别 LLM（尤其推理模型在流式/非流式切换时）会产出每 token 换行的
-    畸形 content，被原样持久化后，marked（breaks:true）把每个换行渲染为 <br>，
-    导致中文逐词竖排。这里在写入历史前做一次兜底。
-
-    策略：不整段暴力合并（那会破坏列表/标题/代码块），而是**按连续短行簇**
-    局部合并——凡一段文本内连续 ≥ 阈值的短行（≤4 字，多为被拆散的 token），
-    且不含 markdown 块级标记（#/|/-/*/>/行号/```），就把这一簇合并为一行，
-    保持长行与块结构原样，避免误伤。
-
-    Returns: 规整后的文本（不匹配时原样返回）。
+    实现在 sage.text_normalize，本处保留薄封装以兼容既有调用点。
+    论文正文与成稿审阅也复用同一套逻辑（见 sage.paper_project）。
     """
-    if not text:
-        return text
+    from sage.text_normalize import normalize_vertical_text
 
-    # 属于块级 markdown 结构的行，作为\"硬边界\"不参与合并
-    def _is_block_marker(line: str) -> bool:
-        return bool(line.strip()) and (
-            line.strip().startswith(("#", "|", "- ", "* ", "+ ", ">", "```"))
-            or (len(line.strip()) >= 2 and line.strip()[0].isdigit() and line.strip()[1] == ".")
-        )
-
-    out_lines: list[str] = []
-    i = 0
-    lines = text.split("\n")
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        if not line.strip() or _is_block_marker(line):
-            out_lines.append(line)
-            i += 1
-            continue
-        # 收集从 i 开始的连续短行簇
-        j = i
-        cluster: list[str] = []
-        while j < n:
-            l = lines[j]
-            if not l.strip():
-                break
-            if _is_block_marker(l):
-                break
-            if len(l.strip()) > 4:
-                break
-            cluster.append(l.strip())
-            j += 1
-        if len(cluster) >= 4:
-            # 连续短行簇：是打散的碎片，合并为一行（去多余空白直接相接）
-            out_lines.append("".join(cluster))
-            i = j
-        else:
-            # 不足以判定为碎片，作为普通行保留
-            out_lines.append(line)
-            i += 1
-    # 第二道兜底：合并"空行分隔的短碎片簇"（逐词/短语一行且行间插空行的竖排）
-    merged = _normalize_blank_split_fragments("\n".join(out_lines))
-    # 第三道兜底：重建被打散的 markdown 表格（还原为可渲染 <table> 的标准表）
-    return _rebuild_scrambled_tables(merged)
-
-
-def _normalize_blank_split_fragments(text: str) -> str:
-    """处理另一种竖排形态：把连续词/短语一个一行、行间插入空行。
-
-    成因：个别 LLM 在流式输出时逐 token 打散并额外补换行，正文被拆成
-    “短语 + 空行 + 短语 + 空行…”，常把 `占` / `位`、`14` / `条`、`100` / `%`
-    乃至把 `-**位置**` 列表项挤到正文里。这里把"一段连续短实体行(每行非块、
-    非空、≤60字)"收集为簇，若 ≥3 行则合并为一行，恢复横排。
-
-    已用 113 列表项 / 53 表格行 / 35 标题项实测：块级结构完整保留不破坏。
-    """
-    if not text:
-        return text
-
-    def _is_block(l: str) -> bool:
-        s = l.strip()
-        if not s:
-            return False
-        if s.startswith(("#", "|", "-", ">", "```")) or s.startswith("*") or s.startswith("+"):
-            return True
-        if set(s) <= set("*-=_"):
-            return True  # --- 分隔线
-        return len(s) >= 2 and s[0].isdigit() and s[1] == "."
-
-    lines = text.split("\n")
-    n = len(lines)
-    out: list[str] = []
-    i = 0
-    while i < n:
-        l = lines[i]
-        s = l.strip()
-        if s == "" or _is_block(l):
-            out.append(l)
-            i += 1
-            continue
-        j = i
-        rows: list[str] = []
-        while j < n:
-            lj = lines[j]
-            sj = lj.strip()
-            if sj == "":
-                j += 1
-                continue
-            if _is_block(lj):
-                break
-            if len(sj) > 60:
-                break
-            rows.append(sj)
-            j += 1
-        if len(rows) >= 3:
-            out.append("".join(rows))
-            i = j
-        else:
-            out.append(l)
-            i += 1
-    return "\n".join(out)
-
-
-def _is_table_separator(s: str) -> bool:
-    """是否 markdown 表格分隔线，如 |---|---|（被打散的表格碎片也含 | 和 -）。"""
-    if not s or "|" not in s:
-        return False
-    return set(s) <= set("|- ")
-
-
-def _parse_scrambled_table(lines: list[str]) -> str | None:
-    """把"竖线分隔+词内拆分"的表格碎片重组为 markdown 表格；失败返回 None。
-
-    成因：LLM 输出时把 `| 章节 | 估算字数 |` 打散成逐格一行（`|` / `章节` / ` |` …），
-    并夹带词内拆分（`估算`+`字数`、`≈`+`420`、` **`+`超`+`**`）。这里按"竖线为列界、
-    行首 `|` 与行尾 ` |` 用前导空格区分"重组为标准表格，使其被前端 marked 识别为 <table>。
-    """
-    rows: list[list[str]] = []
-    row: list[str] = []
-    cur: list[str] = []
-    saw_sep = False
-    for raw in lines:
-        r = raw.rstrip("\n")
-        s = r.strip()
-        if not s:
-            continue
-        if s == "|":  # 既可能是行首 "|"，也可能是单元格边界 " |"
-            if r.startswith(" "):  # 行尾边界 " |"
-                if cur:
-                    row.append("".join(cur)); cur = []
-            else:  # 行首 "|"
-                if cur:
-                    row.append("".join(cur)); cur = []
-                if row:
-                    rows.append(row); row = []
-            continue
-        if _is_table_separator(s):  # 分隔线 "|---|---"
-            if cur:
-                row.append("".join(cur)); cur = []
-            if row:
-                rows.append(row); row = []
-            saw_sep = True
-            continue
-        cur.append(s)  # 单元格文本（跨行合并词内碎片）
-    if cur:
-        row.append("".join(cur))
-    if row:
-        rows.append(row)
-    if not saw_sep or not rows:
-        return None
-    # 表头 = 首个 row，剔除前置说明长句（>40 的 prose 单元格）
-    header = [cell.strip() for cell in rows[0] if cell and len(cell) <= 40]
-    if len(header) < 2:
-        return None
-    cols = len(header)
-    tbl = ["| " + " | ".join(header) + " |", "|" + ("---|" * cols).rstrip("|") + "|"]
-    for rawrow in rows[1:]:
-        rr = [cell.strip() for cell in rawrow]
-        while len(rr) > cols:  # 词内拆分使格数偏多，合并行末碎片（如 "**"）
-            rr[-2] = rr[-2] + rr[-1]
-            rr = rr[:-1]
-        if len(rr) == cols:
-            tbl.append("| " + " | ".join(rr) + " |")
-    return "\n".join(tbl)
-
-
-def _rebuild_scrambled_tables(text: str) -> str:
-    """在归一化文本上，把被打散的表格碎片重建为标准 markdown 表格。"""
-    if not text:
-        return text
-    lines = text.split("\n")
-    n = len(lines)
-    out: list[str] = []
-    i = 0
-    while i < n:
-        cluster: list[str] = []
-        saw_sep = False
-        blanks = 0
-        j = i
-        while j < n and lines[j].strip() == "":
-            j += 1
-        st = j
-        while j < n:
-            lj = lines[j]
-            s = lj.strip()
-            if s == "":
-                blanks += 1
-                if blanks >= 2 and cluster:
-                    break
-                j += 1
-                continue
-            if s.startswith("#") or s.startswith("```"):
-                break
-            if not s.startswith("|") and len(s) > 60:  # 前置/正文长句不入簇
-                break
-            cluster.append(lj)
-            blanks = 0
-            if _is_table_separator(s):
-                saw_sep = True
-            j += 1
-        if len(cluster) >= 4 and saw_sep:
-            tbl = _parse_scrambled_table(cluster)
-            if tbl:
-                out.append(tbl)
-                i = j
-                continue
-        if j > st:
-            out.extend(lines[st:st + 1])
-            i = st + 1
-        else:
-            out.append(lines[i])
-            i += 1
-    return "\n".join(out)
+    return normalize_vertical_text(text)
 
 
 def _replace_nth_data_placeholder(text: str, nth: int, value: str) -> tuple[str, int]:

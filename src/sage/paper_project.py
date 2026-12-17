@@ -25,6 +25,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from sage.paper_filter import is_agent_narrative, is_meaningless_title, strip_meta_comments
+from sage.text_normalize import normalize_paper_text
+
 logger = logging.getLogger(__name__)
 
 # 版本快照保留数量上限（超过自动淘汰最旧）
@@ -100,7 +103,20 @@ for _type_outline in OUTLINES_BY_TYPE.values():
 # 过程性/元信息章节标题特征词：整理汇报员在整合时输出的「整合说明/交付说明/
 # 成稿结构核查/合规要点/与旧版差异」等叙述不属于论文正文，审阅与导出时据此过滤。
 _PROCEDURAL_TITLE_RE = re.compile(
-    r"(说明|核查|要点|差异|记录|汇报|清单|附注|备注|元数据|整合说明|工作日志|流程)"
+    r"(说明|核查|要点|差异|记录|汇报|清单|附注|备注|元数据|整合说明|工作日志|流程"
+    r"|本阶段总结|本轮总结|阶段总结|需要修改|待修改|修改建议|修改的章节"
+    r"|遗留风险|风险与下一步|下一步建议|后续建议|待办|待确认|存疑|尚待|遗留问题"
+    r"|交付说明|成稿说明|写作说明|修改说明|修订说明|审校报告|审校意见|审阅意见"
+    r"|致谢与声明|致谢|声明|附录说明|图表清单|图表目录)"
+)
+
+# 过程性章节的"强信号"：标题以这些词开头/结尾时，几乎必然是工作说明而非正文。
+# 单独用上面的关键词表会误伤正常章节（如"研究风险与对策""实验记录"），
+# 因此对这类易误判的标题额外要求：命中强信号词 且 不属于标准大纲章节。
+_STRONG_PROCEDURAL_RE = re.compile(
+    r"^(本阶段|本轮|需要修改|待修改|修改建议|遗留风险|风险与下一步|下一步建议"
+    r"|后续建议|待办|待确认|存疑|尚待|遗留问题|交付说明|成稿说明|写作说明"
+    r"|修改说明|修订说明|审校报告|审校意见|审阅意见|图表清单|图表目录)"
 )
 
 # 角色产出 → 素材 key（全文保存，供下游 worker 读取）
@@ -113,6 +129,32 @@ ROLE_MATERIAL_KEY = {
     "citation": "references",
     "reviewer": "review_report",
 }
+
+
+# 常见论文章节词表：用于判定竖排残片标题里"序号 + 章节名"的边界。
+_COMMON_CHAPTER_NAMES = (
+    "绪论", "引言", "前言", "概述", "绪论与文献综述",
+    "文献综述", "相关工作", "研究现状", "国内外研究现状",
+    "理论基础", "理论依据", "研究方法", "方法论", "研究设计",
+    "数据与变量", "数据来源", "实证分析", "实验与结果", "实证研究",
+    "结果与分析", "结果讨论", "讨论", "成因分析", "对策建议",
+    "结论", "结论与展望", "总结", "总结与展望", "研究不足",
+    "致谢", "参考文献", "附录",
+)
+
+
+def _split_chapter_name(text: str) -> tuple[str, str]:
+    """把"N章 讨论正文段落。"拆成 ("讨论", "正文段落。")。
+
+    以常见论文章节词表为边界：命中则该词为章节名，其后为正文；
+    未命中则返回 ("", text) 表示不适用。
+    """
+    if not text:
+        return "", ""
+    for name in sorted(_COMMON_CHAPTER_NAMES, key=len, reverse=True):
+        if text.startswith(name):
+            return name, text[len(name):].lstrip()
+    return "", text
 
 
 def estimate_paper_cost(outline: list["PaperSection"]) -> dict:
@@ -257,8 +299,16 @@ class PaperProject:
     # ── 章节正文 ──
 
     def fill_section(self, key: str, content: str):
-        """按 key 写入章节正文（key 不存在于大纲时自动补一节）。"""
-        content = content or ""
+        """按 key 写入章节正文（key 不存在于大纲时自动补一节）。
+
+        写入前做两步净化：
+          1. 竖排归一化：LLM 在流式输出时可能把正文打散成"每行极短"的碎片，
+             若原样保存，前端 marked(breaks:true) 会渲染成逐词竖排；
+          2. 元注释剔除：移除混入正文的"（原"第1章 绪论"，仅改章题…）"这类
+             写给用户看的工作说明，它们不属于论文正文。
+        """
+        content = normalize_paper_text(content or "")
+        content = strip_meta_comments(content)
         for sec in self.outline:
             if sec.key == key:
                 sec.content = content
@@ -277,9 +327,13 @@ class PaperProject:
 
         匹配规则: 标题包含大纲章节的 title 或 key；无法匹配的内容保留为
         "正文其他部分" 章节。这样撰写员按大纲输出后，正文即被结构化存储。
+
+        切分前先做竖排归一化：LLM 竖排输出时 `## 标题` 会被拆成多行碎片，
+        直接切分会导致标题识别失败、正文结构错乱。
         """
         if not markdown:
             return
+        markdown = normalize_paper_text(markdown)
         blocks = re.split(r"(?m)^(#{2,4})\s+(.+?)\s*$", markdown)
         # blocks[0] 是第一个标题之前的内容
         preamble = blocks[0].strip()
@@ -290,11 +344,44 @@ class PaperProject:
             title = blocks[i + 1].strip()
             body = blocks[i + 2].strip()
             i += 3
+            # 竖排拆分残留的标题碎片（如 "## 第" + 正文首行 "5章 讨论"）：
+            # 标题无实义而正文首行是章标题续写时，合并回完整标题。
+            title, body = self._repair_fragmented_title(title, body)
             key = self._match_section_key(title)
             if key is None:
                 key = self._slugify(title)
                 self._ensure_section(key, title)
             self.fill_section(key, body)
+
+    @staticmethod
+    def _repair_fragmented_title(title: str, body: str) -> tuple[str, str]:
+        """修复被竖排拆散的标题：把正文首行的标题续写合并回标题。
+
+        形态：`## 第` 后紧跟 `5章 讨论`——原本应是 `## 第5章 讨论`。
+        仅当标题无实义（见 is_meaningless_title）且正文首行形如
+        "N章 xxx" / "N节 xxx" 时才合并，避免误伤正常正文。
+
+        章节名的边界用「常见论文章节词表」判定：命中词表则该词即章节名，
+        其余部分仍是正文；未命中则整行按正文处理。
+        """
+        if not is_meaningless_title(title) or not body:
+            return title, body
+        lines = body.split("\n")
+        if not lines:
+            return title, body
+        first = lines[0].strip()
+        m = re.match(r"^(\d+\s*[章节])\s*(.*)$", first)
+        if not m:
+            return title, body
+
+        name = m.group(2)
+        # 用章节词表切出"章节名"与"正文"两段
+        sec_name, remainder = _split_chapter_name(name)
+        if not sec_name:
+            return title, body
+        merged = f"{title}{m.group(1)} {sec_name}".strip()
+        rest = "\n".join([remainder] + lines[1:]).strip()
+        return merged, rest
 
     def _match_section_key(self, title: str) -> Optional[str]:
         t = title.lower()
@@ -338,11 +425,19 @@ class PaperProject:
     # ── 全文与成稿 ──
 
     def read_draft(self) -> str:
-        """渲染当前完整草稿（大纲顺序 + 未匹配的附加章节）"""
+        """渲染当前完整草稿（大纲顺序 + 未匹配的附加章节）
+
+        跳过过程性/非论文正文章节（如整理汇报员的「本阶段总结」「需要修改的
+        章节」「遗留风险与下一步建议」），成稿 paper.md 与审阅内容保持一致，
+        只包含论文本身。
+        """
         parts = []
         for sec in self.outline:
-            if sec.content.strip():
-                parts.append(f"## {sec.title}\n\n{sec.content.strip()}")
+            if not sec.content.strip():
+                continue
+            if self._is_non_academic_section(sec):
+                continue
+            parts.append(f"## {sec.title}\n\n{sec.content.strip()}")
         return "\n\n".join(parts)
 
     def draft_word_count(self) -> int:
@@ -372,16 +467,23 @@ class PaperProject:
     def _is_non_academic_section(self, sec: "PaperSection") -> bool:
         """判断章节是否属于非论文正文（审阅/导出时过滤）。
 
-        - _preamble 特殊保留（前端聚合到首章，导出时再处理）
+        - _preamble 特殊保留（前端聚合到首章，导出时再处理）——但若其内容
+          只是 Agent 的操作叙述（如"我先查看工作空间的当前状态…"），
+          则属于思考过程，不进入成稿。
         - 标准大纲 key（默认 + 各论文类型）或设有字数预算的章节视为论文正文
-        - 其余动态追加章节，标题含过程性特征词（整合说明/核查/差异…）的过滤，
-          否则视为正文保留（避免误伤 worker 动态产出的正式章节）
+        - 其余动态追加章节，标题含过程性特征词（整合说明/核查/差异/本阶段总结/
+          需要修改的章节/遗留风险…）的过滤，否则视为正文保留（避免误伤 worker
+          动态产出的正式章节）
         """
         if sec.key == "_preamble":
-            return False
+            return is_agent_narrative(sec.content or "")
         if sec.key in _STD_OUTLINE_KEYS or (sec.target_words or 0) > 0:
             return False
-        return bool(_PROCEDURAL_TITLE_RE.search(sec.title or ""))
+        title = (sec.title or "").strip()
+        # 强信号：以工作流程性词开头的标题，几乎必然是过程性叙述
+        if _STRONG_PROCEDURAL_RE.match(title):
+            return True
+        return bool(_PROCEDURAL_TITLE_RE.search(title))
 
     def review_tree(self) -> list[dict]:
         """审阅视图的章节树：key/title/content/字数/目标字数/锁定/占位符数。
@@ -389,18 +491,30 @@ class PaperProject:
         供前端「成稿审阅」页面展示逐节字数进度与状态。
         只返回论文正文章节；动态追加的非论文章节（整理汇报员的「整合说明/
         交付说明」等过程性叙述）不进入审阅与导出。
+
+        读取时再次做竖排归一化与元注释剔除——兼容早于净化逻辑写入的历史
+        草稿，确保审阅界面显示的永远是横排的纯论文正文。
         """
         from sage.paper_data import find_data_placeholders  # 局部导入避免循环依赖
         tree = []
         for sec in self.outline:
             if self._is_non_academic_section(sec):
                 continue
-            placeholders = list(find_data_placeholders(sec.content)) if sec.content else []
+            content = normalize_paper_text(sec.content or "")
+            content = strip_meta_comments(content)
+            title = sec.title
+            # 存量草稿里可能残留竖排拆分出的残片标题（如 "第"），
+            # 其正文首行往往是完整标题的续写，这里合并回完整标题。
+            if is_meaningless_title(title):
+                title, content = self._repair_fragmented_title(title, content)
+            # 正文被元注释清空后仍有章节骨架（如"引言"只剩工作说明），
+            # 保留条目让用户看到"本章待补"，而不是让章节凭空消失。
+            placeholders = list(find_data_placeholders(content)) if content else []
             tree.append({
                 "key": sec.key,
-                "title": sec.title,
-                "content": sec.content,
-                "word_count": sec.word_count,
+                "title": title,
+                "content": content,
+                "word_count": len(content),
                 "target_words": sec.target_words,
                 "locked": self.is_locked(sec.key),
                 "data_placeholders": [
