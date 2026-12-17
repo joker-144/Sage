@@ -193,9 +193,9 @@ def _only_blank_diff(old: str, new: str) -> bool:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
-        return 1
+        return 0 if len(sys.argv) > 1 else 1
     ws = Path(sys.argv[1]).resolve()
     conv = sys.argv[2] if len(sys.argv) > 2 else None
 
