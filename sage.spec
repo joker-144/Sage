@@ -191,7 +191,48 @@ for _model_dir_name in _pretrained_models:
 
 # ── 隐式导入（PyInstaller 静态分析可能漏掉的动态导入）───
 hiddenimports = []
-hiddenimports += collect_submodules("sage")
+# 注意：collect_submodules("sage") 在源码目录未安装到 site-packages 时返回空，
+# 因此这里显式列出 sage 包的全部子模块——其中 sage.api 仅通过字符串
+# "sage.api:app" 被 uvicorn 动态加载，静态分析无法发现，漏掉会直接导致
+# 打包后的 exe 启动报 "Could not import module sage.api"。
+hiddenimports += [
+    "sage",
+    "sage.api",
+    "sage.cli",
+    "sage.config",
+    "sage.context",
+    "sage.core",
+    "sage.citation_verify",
+    "sage.desktop",
+    "sage.llm",
+    "sage.memory",
+    "sage.paper_data",
+    "sage.paper_export",
+    "sage.paper_filter",
+    "sage.paper_project",
+    "sage.paper_quality",
+    "sage.skill_hub_client",
+    "sage.skill_system",
+    "sage.text_normalize",
+]
+hiddenimports += collect_submodules("sage.agent")
+hiddenimports += collect_submodules("sage.agents")
+hiddenimports += collect_submodules("sage.context")
+hiddenimports += collect_submodules("sage.core")
+hiddenimports += collect_submodules("sage.llm")
+hiddenimports += collect_submodules("sage.memory")
+hiddenimports += collect_submodules("sage.tools")
+# collect_submodules 依赖已安装的包；源码目录未安装时返回空，
+# 这里按文件系统补扫 src/sage 下的全部 .py 模块。
+_src_sage_dir = Path(SPECPATH).resolve() / "src" / "sage" if 'SPECPATH' in dir() else Path("src/sage")
+if _src_sage_dir.is_dir():
+    for _py in _src_sage_dir.rglob("*.py"):
+        _rel = _py.relative_to(_src_sage_dir.parent).with_suffix("")
+        _mod = ".".join(_rel.parts)
+        if _mod.endswith(".__init__"):
+            _mod = _mod[: -len(".__init__")]
+        if _mod not in hiddenimports:
+            hiddenimports.append(_mod)
 if _has_sentence_transformers:
     hiddenimports += collect_submodules("sentence_transformers")
     hiddenimports += collect_submodules("huggingface_hub")
