@@ -92,6 +92,20 @@ def clean_project(papers_dir: Path) -> dict:
         restored_missing = _restore_missing_sections_from_material(cleaned_outline, material)
         stats["restored_missing"] = restored_missing
 
+        # ── 第四步：用素材修正错位的章节边界 ──
+        # 早期版本在「竖排未修复」时切分草稿，`### 1.4` 这类标题被拆成多行，
+        # 切分点落在错误位置，导致「1.1 研究背景」里装着「1.4 技术路线」的正文。
+        # 素材已横排、切分正确，这里按标题重新对齐内容。
+        realigned = _realign_sections_from_material(cleaned_outline, material)
+        stats["realigned"] = realigned
+
+        # ── 第五步：按修正后的匹配逻辑重建章节内容 ──
+        # 早期 _match_section_key 用「包含关系」匹配，会把
+        # 「4.1 消费结构的现状描述」误配到「实验与结果」章，导致两者正文重复。
+        # 这里用 PaperProject 的正确切分重新生成一遍章节正文。
+        rebuilt = _rebuild_from_material(cleaned_outline, material)
+        stats["rebuilt"] = rebuilt
+
         payload["outline"] = cleaned_outline
 
         # 备份后写回
@@ -139,6 +153,101 @@ def _material_sections(material: dict) -> dict[str, str]:
             if stripped and stripped != title:
                 src_map.setdefault(stripped, body)
     return src_map
+
+
+def _rebuild_from_material(outline: list[dict], material: dict) -> int:
+    """用 PaperProject 的正确切分逻辑重建章节正文。
+
+    背景：早期 _match_section_key 用「包含关系」匹配，「4.1 消费结构的现状描述」
+    会被误配到「实验与结果」章（因为该章标题被包含/包含它），导致章与节正文
+    完全相同。现在匹配已改为「标题完全相同 → key 精确 → 包含关系」的优先级，
+    这里用同一套逻辑重新切分素材，覆盖错配的正文。
+
+    只覆盖「素材中存在同名章节」的正文，用户手写的新章节不受影响。
+
+    Returns: 重建的章节数。
+    """
+    source = material.get("draft") or ""
+    if not source or not outline:
+        return 0
+
+    import re
+    import tempfile
+
+    from sage.paper_project import PaperProject
+
+    # 用现有 outline 的 key/title 构造一个临时 project（不含正文），
+    # 让 PaperProject 用修正后的匹配逻辑切分素材
+    tmp = Path(tempfile.mkdtemp())
+    proj = PaperProject(workspace=tmp)
+
+    from sage.paper_project import PaperSection
+    proj.outline = [
+        PaperSection(
+            key=str(s.get("key", "")),
+            title=str(s.get("title", "")),
+            target_words=int(s.get("target_words", 0) or 0),
+            content="",
+        )
+        for s in outline
+    ]
+
+    try:
+        proj.parse_draft_to_sections(source)
+    except Exception:
+        return 0
+
+    # 收集切分结果：key → 正文
+    rebuilt = {s.key: s.content for s in proj.outline if s.content.strip()}
+
+    fixed = 0
+    for sec in outline:
+        key = str(sec.get("key", ""))
+        content = str(sec.get("content", "") or "")
+        new_content = rebuilt.get(key)
+        if new_content and new_content.strip() and new_content.strip() != content.strip():
+            sec["content"] = new_content
+            fixed += 1
+    return fixed
+
+
+def _realign_sections_from_material(outline: list[dict], material: dict) -> int:
+    """用素材修正「章节边界错位」的章节。
+
+    背景：早期版本在竖排未修复时切分草稿，`### 1.4` 这类标题被拆成多行，
+    切分点落在错误位置——「1.1 研究背景」里装着「1.4 技术路线」的正文，
+    章节首行残留 ".4技术路线" 之类的碎片。
+
+    判据：章节正文首行形如 ".N" / ".N.M"（标题编号的残留片段）时，说明
+    该章节的切分边界错了。用素材中同标题章节的正文替换。
+
+    Returns: 修正的章节数。
+    """
+    src_map = _material_sections(material)
+    if not src_map:
+        return 0
+
+    import re
+
+    fixed = 0
+    for sec in outline:
+        content = str(sec.get("content", "") or "")
+        if not content:
+            continue
+        first = content.split("\n")[0].strip()
+        # 正文首行是残留的标题编号片段 → 边界错位
+        if not re.match(r"^\.\d", first):
+            continue
+        title = str(sec.get("title", "")).strip()
+        body = src_map.get(title)
+        if body is None:
+            # 去掉编号前缀再试
+            stripped = re.sub(r"^\d+(?:\.\d+)*\s*[.、．\s]\s*", "", title)
+            body = src_map.get(stripped)
+        if body:
+            sec["content"] = strip_meta_comments(body)
+            fixed += 1
+    return fixed
 
 
 def _restore_missing_sections_from_material(outline: list[dict], material: dict) -> int:

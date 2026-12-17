@@ -399,6 +399,17 @@ class PaperProject:
 
     def _match_section_key(self, title: str) -> Optional[str]:
         t = title.lower()
+        # 优先级 1：标题完全相同（去空白后）——避免「4.1 消费结构的现状描述」
+        # 被包含关系误配到「实验与结果」章。
+        norm_title = re.sub(r"\s+", "", title)
+        for sec in self.outline:
+            if sec.title and re.sub(r"\s+", "", sec.title) == norm_title:
+                return sec.key
+        # 优先级 2：key 精确对应（key 由标题派生，如 "1_1_研究背景"）
+        for sec in self.outline:
+            if sec.key and sec.key.lower() == re.sub(r"[^a-z0-9_一-鿿]+", "_", t).strip("_"):
+                return sec.key
+        # 优先级 3：包含关系匹配
         for sec in self.outline:
             if sec.title and (sec.title in title or title in sec.title):
                 return sec.key
