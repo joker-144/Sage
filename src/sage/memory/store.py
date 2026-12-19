@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -659,20 +660,31 @@ class MemoryStore:
         session_id: str = "",
         model: str = "",
     ) -> int:
-        """记录一次 LLM 调用的 token 用量"""
+        """记录一次 LLM 调用的 token 用量
+
+        created_at 显式写入**本地时间**（而非 SQLite 默认的 CURRENT_TIMESTAMP/UTC），
+        否则"今日统计"在非 UTC 时区会错位——例如 UTC+8 的早上 8 点前，
+        当天的消耗会被算到昨天。
+        """
         total = (prompt_tokens or 0) + (completion_tokens or 0)
         cur = self._conn.execute(
             """INSERT INTO token_usage
-               (conversation_id, session_id, prompt_tokens, completion_tokens, total_tokens, model)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+               (conversation_id, session_id, prompt_tokens, completion_tokens,
+                total_tokens, model, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (conversation_id or None, session_id or None,
-             prompt_tokens or 0, completion_tokens or 0, total, model or None),
+             prompt_tokens or 0, completion_tokens or 0, total, model or None,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
         self._conn.commit()
         return cur.lastrowid
 
     def get_token_stats(self) -> dict:
-        """获取 Token 用量统计（总量 + 今日）"""
+        """获取 Token 用量统计（总量 + 今日）
+
+        "今日"按**本地日期**统计（写入时 created_at 已存本地时间），
+        不用 SQLite 的 date('now')——后者是 UTC，非 UTC 时区会错位。
+        """
         # 总量
         row = self._conn.execute(
             "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
@@ -680,13 +692,15 @@ class MemoryStore:
             "COALESCE(SUM(total_tokens),0) AS t, "
             "COUNT(*) AS n FROM token_usage"
         ).fetchone()
-        # 今日（SQLite CURRENT_TIMESTAMP 为 UTC，这里用 date() 比对）
+        # 今日（按本地日期）
+        today_str = datetime.now().strftime("%Y-%m-%d")
         today = self._conn.execute(
             "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
             "COALESCE(SUM(completion_tokens),0) AS c, "
             "COALESCE(SUM(total_tokens),0) AS t, "
             "COUNT(*) AS n FROM token_usage "
-            "WHERE date(created_at) = date('now')"
+            "WHERE date(created_at) = ?",
+            (today_str,),
         ).fetchone()
         return {
             "total_prompt": row["p"],

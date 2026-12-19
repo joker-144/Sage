@@ -205,6 +205,10 @@ class AgentOrchestrator:
                 system_prompt=prompt,
                 writing_mode=True,
                 persist=False,
+                # Token 用量独立统计：worker 不写对话历史，但消耗必须计入仪表盘
+                persist_token_usage=True,
+                # 工具按需授权：初始只给 request_tools，确有必要才申请工具组
+                tool_auth_mode=True,
             )
             self._configure_worker(self._workers[role])
         return self._workers[role]
@@ -216,7 +220,15 @@ class AgentOrchestrator:
         """
         if self._general_worker is None:
             # 不传 system_prompt，AgentLoop 会使用默认的通用 system prompt
-            self._general_worker = AgentLoop(workspace=self.workspace, writing_mode=True, persist=False)
+            self._general_worker = AgentLoop(
+                workspace=self.workspace,
+                writing_mode=True,
+                persist=False,
+                # Token 用量独立统计（与对话历史持久化解耦）
+                persist_token_usage=True,
+                # 工具按需授权
+                tool_auth_mode=True,
+            )
             self._configure_worker(self._general_worker)
         return self._general_worker
 

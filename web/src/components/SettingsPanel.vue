@@ -63,6 +63,7 @@ const DEFAULT_SETTINGS = {
   baseUrl: 'https://api.deepseek.com/v1',
   temperature: 0.3,
   maxTokens: 8192,
+  maxToolRounds: 12, // 单轮对话内最大工具调用轮次
   tavilyApiKey: '',  // 联网搜索 API Key（可选）
 }
 
@@ -746,6 +747,21 @@ function closeDownloadModal() {
           />
         </div>
         <p class="hint">单次回复的最大 Token 数量，较大值适合长文档生成。</p>
+      </div>
+
+      <div class="form-group">
+        <label>工具调用轮次 <span class="param-value">({{ settings.maxToolRounds }})</span></label>
+        <div class="slider-row">
+          <span class="slider-end">2</span>
+          <input v-model.number="settings.maxToolRounds" type="range" min="2" max="30" step="1" class="slider" />
+          <span class="slider-end">30</span>
+        </div>
+        <div class="range-labels"><span>保守</span><span>标准</span><span>宽松</span></div>
+        <p class="hint">
+          单轮对话内 Agent 最多可连续调用工具的轮次。轮次越多，Agent 能完成越复杂的
+          多步任务（如解析多个 PDF、检索多轮文献），但也更容易产生不必要的工具调用与
+          Token 消耗。常规对话建议 6-10；批量解析文献等重任务可调高。
+        </p>
       </div>
     </div>
 

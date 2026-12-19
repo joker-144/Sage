@@ -58,7 +58,8 @@ def _tool_timeout(name: str) -> float:
 
 @dataclass
 class ToolDef:
-    """工具定义 — 函数 + JSON schema"""
+    """工具定义 — 名称 + 函数 + JSON schema"""
+    name: str
     func: Callable[..., Awaitable[ToolResult]]
     schema: dict[str, Any]
 
@@ -69,10 +70,65 @@ class ToolEngine:
     def __init__(self, workspace: Path):
         self.workspace = workspace
         self._tools: dict[str, ToolDef] = {}
+        # 按需授权：已授权的工具组（单轮对话内有效）
+        self._authorized_groups: set[str] = set()
+        # 是否启用按需授权（未启用时所有工具直接可用）
+        self.auth_enabled: bool = False
         # 进度上报队列（由 AgentLoop 在执行工具期间设置）
         # 长任务工具通过 progress 参数上报进度，实现前端实时进度展示
         self._progress_queue: asyncio.Queue | None = None
         self._register_defaults()
+
+    # ── 按需授权 ──
+
+    @property
+    def authorized_groups(self) -> set[str]:
+        """当前已授权的工具组"""
+        return self._authorized_groups
+
+    def authorize_group(self, group: str) -> list[str]:
+        """授权一个工具组，返回该组内的工具名列表。
+
+        未登记的组名返回空列表（不授权任何工具）。
+        """
+        from sage.tools.tool_auth import TOOL_GROUPS
+
+        entry = TOOL_GROUPS.get(group)
+        if not entry:
+            return []
+        _desc, names = entry
+        self._authorized_groups.add(group)
+        return list(names)
+
+    def is_authorized(self, tool_name: str) -> bool:
+        """工具是否已授权（可调用）
+
+        仅在开启授权模式（auth_enabled=True）时生效；未开启时全部放行，
+        兼容不使用按需授权的调用方。
+        """
+        from sage.tools.tool_auth import group_of
+
+        if not self.auth_enabled:
+            return True
+        return group_of(tool_name) in self._authorized_groups
+
+    def get_schemas(self, only_authorized: bool = False) -> list[dict[str, Any]]:
+        """返回工具的 JSON schema（供 LLM function calling 使用）
+
+        Args:
+            only_authorized: True 时只返回已授权工具组的 schema。
+                用于按需授权模式——未申请的工具不出现在 schema 里，
+                LLM 根本看不到它们，不会产生多余调用。
+        """
+        if not only_authorized or not self.auth_enabled:
+            return [t.schema for t in self._tools.values()]
+
+        from sage.tools.tool_auth import group_of
+
+        return [
+            t.schema for t in self._tools.values()
+            if group_of(t.name) in self._authorized_groups
+        ]
 
     def set_progress_queue(self, queue: asyncio.Queue | None):
         """设置/清除进度上报队列（AgentLoop 在工具执行期间调用）"""
@@ -163,13 +219,46 @@ class ToolEngine:
         agent_ops = AgentOps(self.workspace)
         self.register("create_agent", agent_ops.create_agent, CREATE_AGENT_SCHEMA)
 
+        # 按需授权入口：LLM 初始只能看到这个工具，授权后才解锁具体工具
+        from sage.tools.tool_auth import REQUEST_TOOLS_SCHEMA
+        self.register("request_tools", self.request_tools, REQUEST_TOOLS_SCHEMA)
+
     def register(self, name: str, func: Callable[..., Awaitable[ToolResult]], schema: dict[str, Any]):
         """注册工具"""
-        self._tools[name] = ToolDef(func=func, schema=schema)
+        self._tools[name] = ToolDef(name=name, func=func, schema=schema)
 
-    def get_schemas(self) -> list[dict[str, Any]]:
-        """返回所有工具的 JSON schema（供 LLM function calling 使用）"""
-        return [t.schema for t in self._tools.values()]
+    async def request_tools(self, group: str = "", reason: str = "") -> ToolResult:
+        """申请使用某组工具（按需授权入口）
+
+        LLM 初始只能看到这个工具；申请后该组的工具 schema 才会在下一轮
+        进入 function calling 列表。确有必要才申请——不需要工具直接文字回答。
+        """
+        from sage.tools.tool_auth import TOOL_GROUPS, describe_groups
+
+        names = self.authorize_group(group)
+        if not names:
+            available = "、".join(TOOL_GROUPS.keys())
+            return ToolResult(
+                success=False,
+                output=(
+                    f"未知的工具组「{group}」。可申请的组：{available}\n"
+                    + describe_groups()
+                ),
+                error=f"未知的工具组: {group}",
+            )
+        desc = TOOL_GROUPS[group][0]
+        why = f"（理由：{reason}）" if reason else ""
+        return ToolResult(
+            success=True,
+            output=(
+                f"已授权工具组「{group}」{why}——{desc}。\n"
+                f"可用工具：{', '.join(names)}\n"
+                "这些工具将在下一轮对你可用。现在可以调用它们了；"
+                "若已获得所需信息，请直接给出最终回复，不要再申请其他组。"
+            ),
+            data={"group": group, "tools": names},
+            metadata={"authorized": names},
+        )
 
     async def execute(self, tool_call) -> ToolResult:
         """执行 LLM 请求的工具调用

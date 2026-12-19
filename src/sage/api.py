@@ -2126,6 +2126,7 @@ _DOTENV_KEY_MAP = {
     "LLM_CHAT_MODEL": ("model",),
     "LLM_CHAT_TEMPERATURE": ("temperature",),
     "LLM_CHAT_MAX_TOKENS": ("maxTokens",),
+    "LLM_CHAT_MAX_TOOL_ROUNDS": ("maxToolRounds",),
     "TAVILY_API_KEY": ("tavilyApiKey",),
 }
 
@@ -2228,7 +2229,8 @@ def _save_user_settings(data: dict) -> None:
 
 @app.get("/api/user-settings")
 async def get_user_settings():
-    """获取持久化的用户配置（provider / apiKeys / model / baseUrl / temperature / maxTokens）"""
+    """获取持久化的用户配置（provider / apiKeys / model / baseUrl / temperature /
+    maxTokens / maxToolRounds）"""
     return _load_user_settings()
 
 
@@ -2239,6 +2241,7 @@ class UserSettingsPayload(BaseModel):
     baseUrl: str | None = None
     temperature: float | None = None
     maxTokens: int | None = None
+    maxToolRounds: int | None = None
     tavilyApiKey: str | None = None
 
 

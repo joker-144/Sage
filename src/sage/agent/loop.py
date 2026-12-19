@@ -47,6 +47,7 @@ from sage.core.resilience import (
 from sage.llm.client import LLMClient
 from sage.memory.store import get_store
 from sage.tools.engine import ToolEngine
+from sage.tools.types import ToolResult
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,8 @@ class AgentLoop:
         enable_observability: bool = True,
         writing_mode: bool = False,
         persist: bool = True,
+        persist_token_usage: Optional[bool] = None,
+        tool_auth_mode: bool = False,
     ):
         """AgentLoop
 
@@ -159,8 +162,18 @@ class AgentLoop:
             writing_mode: 写作模式（多智能体协作）。开启时将 LLM 最大输出提升至 16384。
             persist: 是否持久化对话到 SQLite。写作模式内部的 worker 子 Agent
                 设置为 False，避免产生一堆无意义的历史对话记录污染对话列表。
+            persist_token_usage: 是否记录 Token 用量到 SQLite（仪表盘统计）。
+                默认跟随 persist，但可独立开启——多智能体协作的 worker 虽然
+                persist=False（不写对话历史），其 Token 消耗仍应计入统计。
+            tool_auth_mode: 是否启用工具按需授权。开启后 LLM 初始只能看到
+                request_tools 入口，调用它申请工具组后才解锁该组的具体工具，
+                避免把几十个工具一次性塞进 schema 造成浪费与多余调用。
         """
         self.persist = persist
+        # Token 统计与对话历史持久化解耦：worker 不写历史，但必须记 Token
+        self.persist_token_usage = persist if persist_token_usage is None else persist_token_usage
+        # 工具按需授权模式
+        self.tool_auth_mode = tool_auth_mode
         config = get_config()
         self.workspace = workspace or config.workspace
         self.llm = llm or LLMClient()
@@ -169,10 +182,35 @@ class AgentLoop:
         if writing_mode:
             self.llm.max_tokens = 16384
         self.tools = tools or ToolEngine(self.workspace)
+        # 按需授权：引擎侧同步开关，使 is_authorized / get_schemas 行为一致
+        self.tools.auth_enabled = tool_auth_mode
         if system_prompt:
             # 显式传入的（如写作模式 worker 的 agent.json 角色 prompt）原样使用，
             # 不强制追加通用工具清单，避免引入与角色无关的工具
             self.system_prompt = system_prompt
+            if tool_auth_mode:
+                # 按需授权模式：告知 worker 工具需申请，并列出可申请的组
+                from sage.tools.tool_auth import describe_groups
+
+                self.system_prompt += (
+                    "\n\n## 工具使用方式（按需申请）\n"
+                    "工具不会一次性全部可用。需要时先调用 `request_tools` 申请工具组，"
+                    "申请后该组工具在下一轮才可调用。\n"
+                    "写作、润色、改写等纯文本产出通常**不需要工具**，直接输出即可；"
+                    "确需读文件、查文献、解析文档或联网检索时才申请对应组。\n"
+                    "可申请的组：\n" + describe_groups()
+                )
+        elif tool_auth_mode:
+            # 按需授权模式：只列出「工具组」而非全部工具——
+            # 未授权的工具对 LLM 不可见，避免它看到就想用。
+            from sage.tools.tool_auth import describe_groups
+
+            self.system_prompt = (
+                get_system_prompt()
+                + "\n\n## 可申请的工具组\n"
+                "工具需要申请后才能使用。可申请的组：\n"
+                + describe_groups()
+            )
         else:
             # 默认通用 prompt：动态追加 ToolEngine 注册表生成的工具清单，
             # 消灭手工清单与注册表不同步（新增/改名工具自动跟进）
@@ -374,7 +412,13 @@ class AgentLoop:
 
             # 2. 构建 LLM 输入
             messages = self.context.build_messages()
-            tool_schemas = self.tools.get_schemas()
+            if self.tool_auth_mode:
+                # 按需授权：初始只暴露 request_tools 入口，
+                # 申请过的工具组才会带上具体 schema —— 避免几十个工具
+                # 全塞进 prompt 造成浪费，也避免 LLM 见到就想用。
+                tool_schemas = self._authorized_tool_schemas()
+            else:
+                tool_schemas = self.tools.get_schemas()
 
             # 3. 调用 LLM（流式 + 弹性重试）— 实时逐字输出文本/思考内容
             llm_start = time.time()
@@ -705,9 +749,31 @@ class AgentLoop:
         logger.warning("生成轮数上限总结重试耗尽: %s", last_error)
         return ""
 
+    def _authorized_tool_schemas(self) -> list[dict]:
+        """按需授权模式下返回本轮可用的工具 schema。
+
+        - `request_tools` 入口始终可见（否则无法申请任何工具）
+        - 已授权工具组的具体工具 schema 才加入
+        - 未授权的工具不出现在 schema 里 —— LLM 看不见，就不会误调
+        """
+        from sage.tools.tool_auth import REQUEST_TOOLS_SCHEMA, group_of
+
+        schemas: list[dict] = [REQUEST_TOOLS_SCHEMA]
+        authorized = self.tools.authorized_groups
+        for tool in self.tools._tools.values():
+            if tool.name == "request_tools":
+                continue
+            if group_of(tool.name) in authorized:
+                schemas.append(tool.schema)
+        return schemas
+
     def _persist_token_usage(self, usage: dict, session_id: str):
-        """持久化 LLM 调用的 token 用量到 SQLite"""
-        if not self.persist or not usage:
+        """持久化 LLM 调用的 token 用量到 SQLite（供仪表盘统计）
+
+        与 persist（对话历史持久化）解耦：多智能体协作的 worker 虽然
+        persist=False（不写对话历史），其 Token 消耗仍需计入统计。
+        """
+        if not self.persist_token_usage or not usage:
             return
         try:
             store = get_store()
@@ -829,6 +895,29 @@ class AgentLoop:
         """
         tool_start = time.time()
 
+        # 按需授权拦截：未授权的工具不允许执行（防止 LLM 幻觉调用未申请的工具）
+        if self.tool_auth_mode and not self.tools.is_authorized(call.name):
+            from sage.tools.tool_auth import NO_AUTH_HINT, TOOL_GROUPS
+
+            groups = "、".join(
+                f"{gid}({desc})" for gid, (desc, _n) in TOOL_GROUPS.items()
+            )
+            result = ToolResult(
+                success=False,
+                output=NO_AUTH_HINT.format(name=call.name, groups=groups),
+                error=f"工具「{call.name}」未授权，需先调用 request_tools 申请",
+            )
+            if self.observability:
+                self.observability.record_tool_call(
+                    tool_name=call.name,
+                    args=call.arguments,
+                    duration_ms=0,
+                    success=False,
+                    result_summary="",
+                    error=result.error,
+                )
+            return result
+
         # 首次执行
         result = await self.tools.execute(call)
         tool_duration = (time.time() - tool_start) * 1000
@@ -846,6 +935,12 @@ class AgentLoop:
 
         # 无反思引擎或结果成功 → 直接返回
         if not self.reflection_engine:
+            return result
+
+        # 授权类调用不进反思流程：
+        # - request_tools 申请成功无需"反思修正"，失败重试也只是重复申请，纯浪费
+        # - 未授权拦截是策略性拒绝，重试无意义
+        if call.name == "request_tools" or not result.success and "未授权" in (result.error or ""):
             return result
 
         # 记录上下文
@@ -1216,5 +1311,11 @@ def create_agent(
     """创建 Agent 实例（工厂函数）
 
     所有 LLM 配置从 .env 读取（通过 config.get_config()）。
+    默认启用工具按需授权（tool_auth_mode=True）——工具不一次性全给，
+    由 Agent 按需申请工具组，避免不必要的调用与 Token 浪费。
     """
-    return AgentLoop(workspace=workspace, conversation_id=conversation_id)
+    return AgentLoop(
+        workspace=workspace,
+        conversation_id=conversation_id,
+        tool_auth_mode=True,
+    )
