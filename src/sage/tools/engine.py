@@ -104,11 +104,13 @@ class ToolEngine:
         """工具是否已授权（可调用）
 
         仅在开启授权模式（auth_enabled=True）时生效；未开启时全部放行，
-        兼容不使用按需授权的调用方。
+        兼容不使用按需授权的调用方。request_tools 是授权入口，永远放行。
         """
         from sage.tools.tool_auth import group_of
 
         if not self.auth_enabled:
+            return True
+        if tool_name == "request_tools":
             return True
         return group_of(tool_name) in self._authorized_groups
 
@@ -253,7 +255,9 @@ class ToolEngine:
             output=(
                 f"已授权工具组「{group}」{why}——{desc}。\n"
                 f"可用工具：{', '.join(names)}\n"
-                "这些工具将在下一轮对你可用。现在可以调用它们了；"
+                "这些工具从下一轮起直接可用，无需再次申请。\n"
+                "**请直接调用你需要的工具，不要先用 list_dir 之类的工具试探目录**"
+                "（文件路径你已知时，直接 read_file 即可）。\n"
                 "若已获得所需信息，请直接给出最终回复，不要再申请其他组。"
             ),
             data={"group": group, "tools": names},
@@ -276,6 +280,25 @@ class ToolEngine:
 
         if name not in self._tools:
             return ToolResult(success=False, error=f"未知工具: {name}")
+
+        # 授权拦截（最后防线）：未授权的工具不允许执行。
+        # 放在 engine 层而非只在 loop 层，是为覆盖并行执行路径——
+        # 同一批 tool_calls 里 request_tools 与其他工具并发启动时，
+        # 其他工具可能先于授权完成而被检查。
+        if self.auth_enabled and name != "request_tools":
+            from sage.tools.tool_auth import group_of
+
+            if group_of(name) not in self._authorized_groups:
+                from sage.tools.tool_auth import NO_AUTH_HINT, TOOL_GROUPS
+
+                groups = "、".join(
+                    f"{gid}({desc})" for gid, (desc, _n) in TOOL_GROUPS.items()
+                )
+                return ToolResult(
+                    success=False,
+                    output=NO_AUTH_HINT.format(name=name, groups=groups),
+                    error=f"工具「{name}」未授权，需先调用 request_tools 申请",
+                )
 
         tool = self._tools[name]
         timeout = _tool_timeout(name)

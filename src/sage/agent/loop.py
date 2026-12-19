@@ -174,6 +174,10 @@ class AgentLoop:
         self.persist_token_usage = persist if persist_token_usage is None else persist_token_usage
         # 工具按需授权模式
         self.tool_auth_mode = tool_auth_mode
+        # 本批次待执行的授权申请（request_tools）——用于识别"申请+使用"的组合意图
+        self._pending_auth_request: Optional[object] = None
+        # 因等待授权而挂起的工具调用（授权完成后重试）
+        self._deferred_auth_calls: list = []
         config = get_config()
         self.workspace = workspace or config.workspace
         self.llm = llm or LLMClient()
@@ -542,6 +546,9 @@ class AgentLoop:
                     continue
 
                 # 逐个执行工具（带反思修正）
+                # 注意：不能重排调用顺序——add_tool_result 必须与 response.tool_calls
+                # 同序，否则 tool_call_id→结果 乱序会让 LLM 报 400。
+                # 授权时序问题由 _execute_tool_with_reflection 内的兜底处理。
                 for call in response.tool_calls:
                     # 技能调用识别：load_skill 代表 AI 决定使用某个技能
                     skill_name = ""
@@ -636,6 +643,29 @@ class AgentLoop:
                         type="tool_result",
                         tool_name=call.name,
                         content=tool_output,
+                    )
+                    total_tool_calls += 1
+
+                # 授权后重试：同批次"申请+使用"组合中被挂起的工具，
+                # 此时授权已生效，真正执行一次并把结果补进上下文。
+                for _dcall, _dres in await self._retry_deferred_auth_calls(session_id):
+                    if _dres is None:
+                        continue
+                    _dtool_output = (
+                        self._tool_result_text(_dres) if _dres.success
+                        else f"错误: {_dres.error}"
+                    )
+                    self.context.add_tool_result(
+                        _dcall.id, _dcall.name, _dtool_output
+                    )
+                    self._persist_message(
+                        "tool", _dtool_output,
+                        tool_call_id=_dcall.id, tool_name=_dcall.name,
+                    )
+                    yield LoopEvent(
+                        type="tool_result",
+                        tool_name=_dcall.name,
+                        content=_dtool_output,
                     )
                     total_tool_calls += 1
 
@@ -884,6 +914,31 @@ class AgentLoop:
 
         raise RetryExhaustedError(f"LLM 调用异常: {last_error}") from last_error
 
+    async def _retry_deferred_auth_calls(self, session_id: str) -> list[tuple]:
+        """重试因等待授权而挂起的工具调用。
+
+        场景：LLM 在同一批 tool_calls 里既调用 request_tools 又调用某个工具
+        （"申请 + 使用"的组合意图）。执行顺序上未授权工具可能先被检查，
+        此时挂起它；等授权申请执行完、授权生效后再真正执行一次。
+        """
+        pending = getattr(self, "_deferred_auth_calls", None)
+        if not pending:
+            return []
+        self._deferred_auth_calls = []
+        results: list[tuple] = []
+        for call in pending:
+            if not self.tools.is_authorized(call.name):
+                # 仍未授权（申请失败或组名不对）→ 保持拦截提示
+                results.append((call, None))
+                continue
+            try:
+                r = await self._execute_tool_with_reflection(call=call, session_id=session_id)
+                results.append((call, r))
+            except Exception as e:
+                logger.warning("授权后重试工具异常（已隔离）: %s", e)
+                results.append((call, None))
+        return results
+
     async def _execute_tool_with_reflection(self, call, session_id: str):
         """执行工具并触发反思修正（v0.5.0 新增）
 
@@ -896,8 +951,31 @@ class AgentLoop:
         tool_start = time.time()
 
         # 按需授权拦截：未授权的工具不允许执行（防止 LLM 幻觉调用未申请的工具）
-        if self.tool_auth_mode and not self.tools.is_authorized(call.name):
+        # request_tools 是授权入口本身，永远放行（否则无法申请任何工具）
+        if (
+            self.tool_auth_mode
+            and call.name != "request_tools"
+            and not self.tools.is_authorized(call.name)
+        ):
             from sage.tools.tool_auth import NO_AUTH_HINT, TOOL_GROUPS
+
+            # 同批次里若 LLM 同时申请了工具组（request_tools），本次调用是
+            # "申请 + 使用"的组合意图——等授权申请执行完再放行本工具，
+            # 否则会被拦成"未授权"，导致 LLM 反复重试申请（纯浪费）。
+            pending = getattr(self, "_pending_auth_request", None)
+            if pending is not None and pending is not call:
+                if not hasattr(self, "_deferred_auth_calls"):
+                    self._deferred_auth_calls = []
+                self._deferred_auth_calls.append(call)
+                result = ToolResult(
+                    success=False,
+                    output=(
+                        "已收到同批次的工具授权申请，本调用将在授权完成后自动重试。"
+                    ),
+                    error="待授权",
+                    metadata={"deferred": True},
+                )
+                return result
 
             groups = "、".join(
                 f"{gid}({desc})" for gid, (desc, _n) in TOOL_GROUPS.items()
@@ -919,7 +997,12 @@ class AgentLoop:
             return result
 
         # 首次执行
+        if call.name == "request_tools":
+            # 标记本批次的授权申请——同批次里"申请+使用"的其他工具据此延后放行
+            self._pending_auth_request = call
         result = await self.tools.execute(call)
+        if call.name == "request_tools":
+            self._pending_auth_request = None
         tool_duration = (time.time() - tool_start) * 1000
 
         # 可观测性：记录工具调用
@@ -1025,22 +1108,51 @@ class AgentLoop:
                 to_run.append((idx, call, dedup_key))
 
         # 2) 并发执行未命中缓存的调用（无进度队列：白名单工具均不声明 progress 参数）
+        #    按需授权模式下的两阶段执行：先把 request_tools 串行跑完完成授权，
+        #    再并发跑其余工具——否则同一批里的其他工具可能先于授权完成而被拦截。
         exec_by_idx: dict[int, tuple] = {}
         if to_run:
+            auth_calls = []
+            other_calls = []
+            for item in to_run:
+                (auth_calls if item[1].name == "request_tools" else other_calls).append(item)
+
             async def _run_one(idx, call, dedup_key):
                 r = await self._execute_tool_with_reflection(call=call, session_id=session_id)
                 return idx, dedup_key, r
 
-            gathered = await asyncio.gather(
-                *[_run_one(i, c, dk) for (i, c, dk) in to_run],
-                return_exceptions=True,
-            )
-            for item in gathered:
-                if isinstance(item, BaseException):
-                    logger.warning("并行工具执行异常（已隔离）: %s", item)
-                    continue
-                idx, dedup_key, r = item
-                exec_by_idx[idx] = (r, dedup_key)
+            # 阶段一：授权申请（串行，保证后续工具有效授权）
+            if auth_calls:
+                for idx, call, dedup_key in auth_calls:
+                    try:
+                        r = await self._execute_tool_with_reflection(call=call, session_id=session_id)
+                        exec_by_idx[idx] = (r, dedup_key)
+                    except Exception as e:
+                        logger.warning("工具授权申请异常（已隔离）: %s", e)
+
+            # 阶段二：其余工具并发执行
+            if other_calls:
+                gathered = await asyncio.gather(
+                    *[_run_one(i, c, dk) for (i, c, dk) in other_calls],
+                    return_exceptions=True,
+                )
+                for item in gathered:
+                    if isinstance(item, BaseException):
+                        logger.warning("并行工具执行异常（已隔离）: %s", item)
+                        continue
+                    idx, dedup_key, r = item
+                    exec_by_idx[idx] = (r, dedup_key)
+
+        # 2.5) 授权后重试：同批次"申请+使用"中被挂起的工具，
+        #      此时授权已生效，重新执行并写回结果
+        for _dcall, _dres in await self._retry_deferred_auth_calls(session_id):
+            if _dres is None:
+                continue
+            _dkey = self._dedup_key(_dcall)
+            for _i, (_ci, _cc, _ck) in enumerate(to_run):
+                if _ci is _dcall:
+                    exec_by_idx[_i] = (_dres, _dkey)
+                    break
 
         # 3) 按原序成对发事件 + 写上下文 + 持久化 + 回填缓存
         for idx, call in enumerate(calls):
