@@ -977,11 +977,18 @@ async def review_export_docx(req: ExportDocxRequest):
     sections = project.full_text_sections()
 
     # 归并无意义章节：与前端 loadDraft 一致
+    # _preamble（论文题目）单独成章放最前 —— 它的内容本身就是「# 论文题目」，
+    # 若按原逻辑并入首个章节，导出会变成「摘要 → 论文题目 → 摘要正文」，
+    # 与页面（题目在最前）不一致。
     useful: list[dict] = []
     carry = ""
+    preamble = ""
     for s in sections:
         title = str(s.get("title") or "").strip()
-        if s.get("key") == "_preamble" or _re.fullmatch(r"\d+", title):
+        if s.get("key") == "_preamble":
+            preamble = str(s.get("content") or "").strip()
+            continue
+        if _re.fullmatch(r"\d+", title):
             if s.get("content"):
                 carry = (carry + "\n\n" if carry else "") + s["content"]
             continue
@@ -993,6 +1000,8 @@ async def review_export_docx(req: ExportDocxRequest):
         raise HTTPException(status_code=404, detail="当前工作区还没有可导出的论文草稿")
 
     draft = _full_text_markdown(useful)
+    if preamble:
+        draft = f"{preamble}\n\n{draft}"
 
     # 文件名：优先取首章标题或成稿文件名，兜底「论文成稿」
     stem = Path(project._draft_path).stem

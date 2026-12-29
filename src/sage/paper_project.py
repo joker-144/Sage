@@ -117,7 +117,19 @@ _PROCEDURAL_TITLE_RE = re.compile(
     # 明确的过程性短语
     r"|本阶段总结|本轮总结|阶段总结|需要修改|待修改|修改建议|修改的章节"
     r"|遗留风险|风险与下一步|下一步建议|后续建议|待办|待确认|存疑|尚待|遗留问题"
+    # 写作流程产出的元文档（大纲规划说明、给后续修订的待办清单）
+    r"|前置部分|后置部分|补充部分|写作提示|结构问题|定稿提示|供后续修订|供后续处理"
+    r"|结构总览|章节总览|结构一览|章节一览"
     r"|致谢与声明)"
+)
+
+# 元文档内容特征：形如「**摘要**（约 400 字，含研究目的…）」的规划清单，
+# 或「建议每章只保留一处导语」这类给后续修订的处置建议。
+_PLANNING_CONTENT_RE = re.compile(
+    r"(（约\s*\d+\s*字"        # 字数规划
+    r"|建议每章|建议保留|建议删除|建议补充|处置建议|后续修订时"
+    r"|本文档只用于|本节仅用于"
+    r"|列出章节层级|标注该节承担|所辖表图)"
 )
 
 # 过程性章节的"强信号"：标题以这些词开头/结尾时，几乎必然是工作说明而非正文。
@@ -132,6 +144,80 @@ _STRONG_PROCEDURAL_RE = re.compile(
 # 不参与「第 N 章」编号的独立章节：摘要置于正文之前，结论/参考文献置于之后，
 # 它们不是「1.x / 2.x …」编号章节的父级。
 _NON_NUMBERED_CHAPTER_KEYS = {"abstract", "conclusion", "references"}
+
+# 论文前置/后置章节（摘要、参考文献、题目等）——它们排在正文之前或之后，
+# 不参与「第 N 章」编号，也不能作为 1.x / 2.x 的父级。
+_FRONT_BACK_TITLES = {
+    "摘要", "abstract", "关键词", "keywords", "参考文献", "references",
+    "致谢", "致谢与声明", "声明", "附录",
+}
+
+# 中文数字 → 阿拉伯数字（用于解析「第N章」）
+_CN_DIGITS = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+    "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12, "十三": 13,
+    "十四": 14, "十五": 15, "十六": 16, "十七": 17, "十八": 18,
+    "十九": 19, "二十": 20,
+}
+
+
+def _is_back_section(key: str, title: str) -> bool:
+    """判断是否为论文后置章节（参考文献、致谢、附录等）——应排在正文之后"""
+    k = (key or "").strip().lower()
+    if k in ("references",):
+        return True
+    t = (title or "").strip().lower()
+    for name in ("参考文献", "references", "致谢", "致谢与声明", "声明", "附录"):
+        if t.startswith(name) and len(t) <= len(name) + 8:
+            return True
+    return False
+
+
+def _parse_chapter_no(title: str) -> int | None:
+    """从章节标题解析章序号
+
+    支持「第3章 xxx」「第三章 xxx」「第 3 章」等写法，
+    返回 None 表示标题里没有章序号。
+    """
+    if not title:
+        return None
+    m = re.search(r"第\s*([0-9]+|[零一二三四五六七八九十]+)\s*章", title)
+    if not m:
+        return None
+    raw = m.group(1)
+    if raw.isdigit():
+        return int(raw)
+    # 中文数字（支持到「二十」级别）
+    if raw in _CN_DIGITS:
+        return _CN_DIGITS[raw]
+    if raw.startswith("十"):
+        rest = raw[1:]
+        if len(rest) == 1 and rest in _CN_DIGITS:
+            return 10 + _CN_DIGITS[rest]
+    if len(raw) == 3 and raw[1] == "十":
+        a, b = raw[0], raw[2]
+        if a in _CN_DIGITS and b in _CN_DIGITS:
+            return _CN_DIGITS[a] * 10 + _CN_DIGITS[b]
+    return None
+
+
+def _is_front_or_back_section(key: str, title: str) -> bool:
+    """判断是否为论文前置/后置章节（摘要、参考文献、题目等）
+
+    这些章节排在正文之前或之后，不参与「第 N 章」编号，
+    也不能作为 1.x / 2.x 编号章节的父级。
+    """
+    k = (key or "").strip().lower()
+    if k in ("_preamble", "abstract", "references"):
+        return True
+    t = (title or "").strip().lower()
+    if t in _FRONT_BACK_TITLES:
+        return True
+    # 标题形如「摘要」「Abstract」带前后缀的（关键词/致谢等）
+    for name in _FRONT_BACK_TITLES:
+        if t.startswith(name) and len(t) <= len(name) + 8:
+            return True
+    return False
 
 # 角色产出 → 素材 key（全文保存，供下游 worker 读取）
 ROLE_MATERIAL_KEY = {
@@ -528,9 +614,23 @@ class PaperProject:
                 emit(child)
 
         # 顶层：无 parent，或 parent 不在列表里，也不是任何节点的子级
-        for s in sections:
-            if s["key"] in child_keys:
-                continue
+        tops = [s for s in sections if s["key"] not in child_keys]
+        # 论文前置章节（题目/摘要）应排在正文之前 —— 大纲里它们有时被排在
+        # 章之后（写作流程追加所致），直接按原序输出会得到「摘要在结论后」
+        # 这种不符合论文结构的顺序。
+        # 注意先判后置（参考文献等），「参考文献」同时命中前后置词表。
+        back = [
+            s for s in tops
+            if _is_back_section(s.get("key", ""), s.get("title", ""))
+        ]
+        front = [
+            s for s in tops
+            if s not in back
+            and _is_front_or_back_section(s.get("key", ""), s.get("title", ""))
+        ]
+        middle = [s for s in tops if s not in front and s not in back]
+
+        for s in front + middle + back:
             emit(s)
         # 兜底：孤儿节点（parent 指向已消失的章节）也要输出，别丢内容
         for s in sections:
@@ -583,25 +683,44 @@ class PaperProject:
 
         以**编号**为主规则：节的编号首段 N（如 "1.1" 的 1）对应大纲中第 N 个
         正文章（引言=1、相关工作=2、研究方法=3、实验与结果=4、讨论=5…）。
-        摘要/结论/参考文献等独立章不参与编号。
+        摘要/参考文献等独立章不参与编号。
+
+        章序号的确定**优先解析标题里的「第N章」**（含中文数字）——
+        大纲的 key 是 LLM 自由生成的（可能是 literature_review、research_design
+        等自定义值），依赖固定 key 白名单会让这些章「掉出」编号表，
+        导致 2.x 之类的节被归到错误的章下。解析不到序号时才回退到位置序号。
 
         仅当编号超出大纲章节范围时，才用标题语义兜底匹配
         （如大纲只有 3 章但出现「4.1 现状描述」，按"现状"归到实验与结果）。
         """
-        # 大纲中的正文章（按顺序编号，从 1 开始）
-        # 摘要/结论/参考文献等独立成章，不参与「第 N 章」编号，
-        # 否则 1.1 会被错误地归到「摘要」之下。
+        # 章序号表：key → 章序号
+        chapter_by_no: dict[int, str] = {}
+        # 有字数预算的顶层章节（摘要/参考文献等前后置章除外）
         chapters: list[dict] = []
         for sec in self.outline:
-            if sec.key not in _STD_OUTLINE_KEYS:
-                continue
             if (sec.target_words or 0) <= 0:
                 continue
-            if sec.key in _NON_NUMBERED_CHAPTER_KEYS:
+            if _is_front_or_back_section(sec.key, sec.title):
                 continue
             chapters.append({"key": sec.key, "title": sec.title or ""})
         if not chapters:
             return {}
+
+        # 1) 优先用标题里的「第N章」确定序号（不依赖 key）
+        for idx, ch in enumerate(chapters):
+            no = _parse_chapter_no(ch["title"])
+            if no and no not in chapter_by_no:
+                chapter_by_no[no] = ch["key"]
+        # 2) 未解析到序号的章，按位置补进尚未占用的序号
+        used = set(chapter_by_no.values())
+        next_no = 1
+        for ch in chapters:
+            if ch["key"] in used:
+                continue
+            while next_no in chapter_by_no:
+                next_no += 1
+            chapter_by_no[next_no] = ch["key"]
+            used.add(ch["key"])
 
         # 标题语义 → 大纲章节 key（仅作编号越界时的兜底）
         _SEMANTIC_RULES = [
@@ -626,9 +745,8 @@ class PaperProject:
 
             # 主规则：编号
             parent_key = None
-            idx = chapter_no - 1
-            if 0 <= idx < len(chapters):
-                parent_key = chapters[idx]["key"]
+            if chapter_no in chapter_by_no:
+                parent_key = chapter_by_no[chapter_no]
             else:
                 # 兜底：编号越界时按标题语义匹配
                 for keywords, target_key in _SEMANTIC_RULES:
@@ -730,10 +848,19 @@ class PaperProject:
         if sec.key in _STD_OUTLINE_KEYS or (sec.target_words or 0) > 0:
             return False
         title = (sec.title or "").strip()
+        # 自动生成的章节目录（写作流程的中间产物，不属于论文正文）
+        if title.replace(" ", "") in ("目录", "目次", "TableofContents", "Contents"):
+            return True
         # 强信号：以工作流程性词开头的标题，几乎必然是过程性叙述
         if _STRONG_PROCEDURAL_RE.match(title):
             return True
-        return bool(_PROCEDURAL_TITLE_RE.search(title))
+        if _PROCEDURAL_TITLE_RE.search(title):
+            return True
+        # 内容特征：元文档（大纲规划说明 / 给后续修订的待办清单）
+        content = sec.content or ""
+        if content and _PLANNING_CONTENT_RE.search(content[:2000]):
+            return True
+        return False
 
     def review_tree(self) -> list[dict]:
         """审阅视图的章节树：key/title/content/字数/目标字数/锁定/占位符数。
