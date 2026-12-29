@@ -67,8 +67,10 @@ class ToolDef:
 class ToolEngine:
     """工具引擎 — 注册、schema 生成、执行调度"""
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, conversation_id: str = ""):
         self.workspace = workspace
+        # 当前对话 id：用于隔离其他对话的论文产物目录（.sage/papers/{其他对话}/）
+        self.conversation_id = (conversation_id or "").strip()
         self._tools: dict[str, ToolDef] = {}
         # 按需授权：已授权的工具组（单轮对话内有效）
         self._authorized_groups: set[str] = set()
@@ -163,7 +165,7 @@ class ToolEngine:
 
     def _register_defaults(self):
         """注册内置工具（Sage 论文写作系统）"""
-        file_ops = FileOps(self.workspace)
+        file_ops = FileOps(self.workspace, self.conversation_id)
         paper_ops = PaperOps(self.workspace)
 
         # 文件操作（通用）

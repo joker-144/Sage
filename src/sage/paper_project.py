@@ -1032,10 +1032,16 @@ class PaperProject:
         return True
 
     def export_latex(self, out_path=None, title: str = "") -> Path:
-        """把当前草稿导出为 LaTeX 文件（默认 workspace/paper.tex），返回路径。"""
+        """把当前草稿导出为 LaTeX 文件，返回路径。
+
+        默认与草稿同目录（.sage/papers/{conversation_id}/paper.tex）——
+        若写到工作空间根目录，下一轮对话的 Agent 用 list_dir/read_file
+        就会把上一轮的论文当成素材读进去，干扰新对话。
+        """
         from sage.paper_export import to_latex
         latex = to_latex(self.read_draft(), title=title or self._draft_path.stem)
-        out = Path(out_path) if out_path else self.workspace / "paper.tex"
+        out = Path(out_path) if out_path else self._draft_path.parent / "paper.tex"
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(latex, encoding="utf-8")
         return out
 

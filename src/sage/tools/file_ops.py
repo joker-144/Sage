@@ -37,25 +37,55 @@ _pending_deletes: dict[str, tuple[Path, float]] = {}
 class FileOps:
     """文件操作工具 — 支持 workspace 相对路径和文件系统绝对路径"""
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, conversation_id: str = ""):
         self.workspace = workspace.resolve()
+        # 当前对话 id：用于隔离「其他对话的论文产物」目录，
+        # 避免新对话的 Agent 把上一轮生成的论文当成素材读进去
+        self.conversation_id = (conversation_id or "").strip()
+
+    def _other_conversation_dir(self) -> Path | None:
+        """返回其他对话的论文产物目录（不可见）"""
+        if not self.conversation_id:
+            return None
+        return self.workspace / ".sage" / "papers"
+
+    def _is_hidden_internal(self, path: Path) -> bool:
+        """判断路径是否属于「其他对话的产物目录」——这类内容不该被 Agent 看到"""
+        papers_dir = self._other_conversation_dir()
+        if papers_dir is None:
+            return False
+        try:
+            rel = path.resolve().relative_to(papers_dir.resolve())
+        except ValueError:
+            return False
+        # rel 的第一段是对话 id —— 与当前对话不同即为其他对话的产物
+        parts = rel.parts
+        if not parts:
+            return False
+        return parts[0] != self.conversation_id
 
     def _resolve(self, path: str) -> Path:
         """安全解析路径
 
         - 绝对路径：走外部文件系统校验（C 盘限用户目录，其他盘自由）
         - 相对路径：限制在 workspace 内（防止目录穿越）
+        - 其他对话的产物目录（.sage/papers/{其他对话}/）：一律拒绝访问
         """
         p = Path(path)
         if p.is_absolute():
-            return self._validate_external_path(p)
-        # 相对路径：限制在 workspace 内
-        clean = p.as_posix().lstrip("/")
-        resolved = (self.workspace / clean).resolve()
-        try:
-            resolved.relative_to(self.workspace)
-        except ValueError:
-            raise ValueError(f"路径越界: {path}")
+            resolved = self._validate_external_path(p)
+        else:
+            # 相对路径：限制在 workspace 内
+            clean = p.as_posix().lstrip("/")
+            resolved = (self.workspace / clean).resolve()
+            try:
+                resolved.relative_to(self.workspace)
+            except ValueError:
+                raise ValueError(f"路径越界: {path}")
+        if self._is_hidden_internal(resolved):
+            raise ValueError(
+                f"该路径属于其他对话的论文产物，不对当前对话开放: {path}"
+            )
         return resolved
 
     def _validate_external_path(self, path: Path) -> Path:
@@ -164,11 +194,15 @@ class FileOps:
         """列出目录内容"""
         try:
             target = self._resolve(path)
+
             if not target.is_dir():
                 return ToolResult(success=False, error=f"不是目录: {path}")
 
             items = []
             for item in sorted(target.iterdir()):
+                # 隐藏其他对话的论文产物目录（避免新对话看到上一轮论文）
+                if self._is_hidden_internal(item):
+                    continue
                 prefix = "[DIR] " if item.is_dir() else "[FILE]"
                 items.append(f"{prefix} {item.name}")
 

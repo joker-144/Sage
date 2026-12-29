@@ -182,11 +182,14 @@ class AgentLoop:
         config = get_config()
         self.workspace = workspace or config.workspace
         self.llm = llm or LLMClient()
+        # 对话 id 需在创建工具引擎前就确定 —— 工具引擎据此隔离
+        # 其他对话的论文产物目录（.sage/papers/{其他对话}/）
+        self.conversation_id = conversation_id
         # 写作模式（多智能体协作）需要更长的输出以撰写论文段落/章节
         # 单 Agent 模式沿用配置默认值（8192），写作模式提升至 16384
         if writing_mode:
             self.llm.max_tokens = 16384
-        self.tools = tools or ToolEngine(self.workspace)
+        self.tools = tools or ToolEngine(self.workspace, conversation_id=self.conversation_id or "")
         # 按需授权：引擎侧同步开关，使 is_authorized / get_schemas 行为一致
         self.tools.auth_enabled = tool_auth_mode
         if system_prompt:
@@ -259,7 +262,6 @@ class AgentLoop:
             system_prompt=self.system_prompt,
         )
         self.max_tool_rounds = config.llm_chat_max_tool_rounds
-        self.conversation_id = conversation_id
 
         # v0.5.0 新增：反思引擎
         self.enable_reflection = enable_reflection
