@@ -13,7 +13,6 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
-import httpx
 from openai import AsyncOpenAI, OpenAI
 
 from sage.config import get_config
@@ -68,11 +67,19 @@ class LLMClient:
         # 异步客户端（用于 AgentLoop，不阻塞事件循环）
         # DeepSeek 官方推荐: connect=10s, read=60s, write=30s
         # read=60s 确保非流式 tool_calling 响应有足够时间（复杂推理 + 多工具调用）
-        _stream_timeout = httpx.Timeout(
-            connect=10.0,   # 建立 TCP 连接
-            read=60.0,      # 响应读取超时（流式: 逐chunk; 非流式: 完整响应）
-            write=30.0,     # 发送请求体
-            pool=10.0,      # 从连接池获取连接
+        #
+        # 超时用 4 元组 (connect, read, write, pool) 而不是 httpx.Timeout：
+        # openai 1.x 内部用 httpx，openai 3.x 内部换成了 httpx2，两者的
+        # Timeout 是**不同的类**。传入 httpx.Timeout 给 openai 3.x 会抛
+        #   TypeError: Invalid timeout: expected a number, `None`, a tuple or
+        #   `httpx2.Timeout`, got <class 'httpx.Timeout'>
+        # 导致 LLMClient 构造失败、整个对话流崩溃（前端显示"network error"）。
+        # 元组形式被 httpx 与 httpx2 同时支持，可跨 openai 版本通用。
+        _stream_timeout = (
+            10.0,   # 建立 TCP 连接
+            60.0,   # 响应读取超时（流式: 逐chunk; 非流式: 完整响应）
+            30.0,   # 发送请求体
+            10.0,   # 从连接池获取连接
         )
         self._async = AsyncOpenAI(
             api_key=_api_key,

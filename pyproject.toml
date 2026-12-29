@@ -34,7 +34,10 @@ classifiers = [
 ]
 
 dependencies = [
-    "openai>=1.50.0",
+    # openai 必须限制主版本：3.x 起内部 HTTP 层从 httpx 换成 httpx2，
+    # 与项目直接使用的 httpx 不是同一个包，跨版本混用会导致运行时异常。
+    # （代码侧已改为两代通用的 4 元组 timeout，此约束作为纵深防御）
+    "openai>=1.50.0,<4.0.0",
     "pydantic>=2.8.0",
     "pydantic-settings>=2.5.0",
     "python-dotenv>=1.0.0",
