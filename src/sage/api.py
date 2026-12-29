@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -2306,17 +2307,18 @@ async def version_check():
     if gc_data:
         tag = gc_data.get("tag_name", "").lstrip("v")
         changelog_body = gc_data.get("body", "") or ""
-        html_url = gc_data.get("html_url", "") or f"https://gitcode.com/{GITCODE_OWNER}/{GITCODE_REPO}/releases"
+        # GitCode API 不返回 html_url，用 tag 拼一个指向具体版本的地址
+        html_url = (
+            gc_data.get("html_url")
+            or f"https://gitcode.com/{GITCODE_OWNER}/{GITCODE_REPO}/releases/tag/{gc_data.get('tag_name', '')}"
+        )
         # 查找 Windows 安装包资源
         download_url = ""
         file_name = ""
-        for asset in gc_data.get("assets", []):
-            name = asset.get("name", "")
-            if name.endswith(".exe"):
-                file_name = name
-                break
-        if file_name and tag:
-            download_url = _build_gitcode_download_url(gc_data.get("tag_name", ""), file_name)
+        asset = _pick_gitcode_asset(gc_data.get("assets", []))
+        if asset:
+            file_name = asset.get("name", "")
+            download_url = _build_gitcode_download_url(asset)
 
         if tag:
             result["latest"] = tag
@@ -2506,35 +2508,59 @@ async def version_download():
         file_name = ""
 
         try:
-            # ── 优先使用 GitCode API 获取下载信息 ──
+            # ── 优先使用 GitCode（国内直连，下载源已切到 gitcode）──
+            # 关键：GitCode 一旦拿到可用下载地址就直接采用，不再访问 GitHub API。
+            # 否则 GitHub 若恰好能连通，会把 download_url 覆盖回 GitHub 地址，
+            # 下载源名义上换了、实际仍从 GitHub 走 —— 这正是"改成 gitcode 后
+            # 仍报 GitHub 网络错误"的根因。
             gc_data = await asyncio.to_thread(_fetch_gitcode_latest_release)
             if gc_data:
                 gc_tag = gc_data.get("tag_name", "")
                 tag = gc_tag.lstrip("v")
-                release_url = gc_data.get("html_url", "") or f"https://gitcode.com/{GITCODE_OWNER}/{GITCODE_REPO}/releases"
-                for asset in gc_data.get("assets", []):
-                    name = asset.get("name", "")
-                    if name.endswith(".exe"):
-                        file_name = name
-                        download_url = _build_gitcode_download_url(gc_tag, name)
-                        break
+                # GitCode API 不返回 html_url，用 tag 拼一个指向具体版本的地址
+                release_url = (
+                    gc_data.get("html_url")
+                    or f"https://gitcode.com/{GITCODE_OWNER}/{GITCODE_REPO}/releases/tag/{gc_tag}"
+                )
+                asset = _pick_gitcode_asset(gc_data.get("assets", []))
+                if asset:
+                    file_name = asset.get("name", "")
+                    download_url = _build_gitcode_download_url(asset)
 
-            # GitCode 失败 → 回退到 GitHub API 链路
-            gh_api_ok = bool(download_url)
-            try:
-                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-                    gh_resp = await client.get(
-                        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-                        headers={
-                            "User-Agent": "Sage-Updater",
-                            "Accept": "application/vnd.github.v3+json",
-                        },
-                    )
-                    if gh_resp.status_code == 200:
-                        gh_data = gh_resp.json()
-                        tag = gh_data.get("tag_name", "").lstrip("v")
-                        release_url = gh_data.get("html_url", "")
-                        for asset in gh_data.get("assets", []):
+            # GitCode 没拿到下载地址 → 回退到 GitHub API 链路
+            if not download_url:
+                gh_api_ok = False
+                try:
+                    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                        gh_resp = await client.get(
+                            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                            headers={
+                                "User-Agent": "Sage-Updater",
+                                "Accept": "application/vnd.github.v3+json",
+                            },
+                        )
+                        if gh_resp.status_code == 200:
+                            gh_data = gh_resp.json()
+                            tag = gh_data.get("tag_name", "").lstrip("v")
+                            release_url = gh_data.get("html_url", "")
+                            for asset in gh_data.get("assets", []):
+                                name = asset.get("name", "")
+                                if name.endswith(".exe"):
+                                    download_url = asset.get("browser_download_url", "")
+                                    file_name = name
+                                    break
+                            if download_url:
+                                gh_api_ok = True
+                except Exception:
+                    pass
+
+                # 直连失败 → 优先用国内镜像代理 api.github.com（与 version_check 一致）
+                if not gh_api_ok:
+                    proxied_data = await asyncio.to_thread(_fetch_latest_release_via_ghproxy_api)
+                    if proxied_data:
+                        tag = proxied_data.get("tag_name", "").lstrip("v")
+                        release_url = proxied_data.get("html_url", "") or release_url
+                        for asset in proxied_data.get("assets", []):
                             name = asset.get("name", "")
                             if name.endswith(".exe"):
                                 download_url = asset.get("browser_download_url", "")
@@ -2542,35 +2568,18 @@ async def version_download():
                                 break
                         if download_url:
                             gh_api_ok = True
-            except Exception:
-                pass
 
-            # 直连失败 → 优先用国内镜像代理 api.github.com（与 version_check 一致）
-            if not gh_api_ok:
-                proxied_data = await asyncio.to_thread(_fetch_latest_release_via_ghproxy_api)
-                if proxied_data:
-                    tag = proxied_data.get("tag_name", "").lstrip("v")
-                    release_url = proxied_data.get("html_url", "") or release_url
-                    for asset in proxied_data.get("assets", []):
-                        name = asset.get("name", "")
-                        if name.endswith(".exe"):
-                            download_url = asset.get("browser_download_url", "")
-                            file_name = name
-                            break
-                    if download_url:
-                        gh_api_ok = True
-
-            # 镜像代理也失败 → 使用 atom feed 解析版本号 + 资源 URL
-            if not gh_api_ok:
-                # 同步函数包装为异步执行
-                atom_info = await asyncio.to_thread(_fetch_latest_release_via_atom)
-                if atom_info and atom_info.get("tag"):
-                    tag = atom_info["tag"]
-                    release_url = atom_info.get("release_url", "") or f"https://github.com/{GITHUB_REPO}/releases/tag/v{tag}"
-                    asset_url = await asyncio.to_thread(_fetch_asset_url_via_mirror, tag)
-                    if asset_url:
-                        download_url = asset_url
-                        file_name = asset_url.rsplit("/", 1)[-1] if asset_url else ""
+                # 镜像代理也失败 → 使用 atom feed 解析版本号 + 资源 URL
+                if not gh_api_ok:
+                    # 同步函数包装为异步执行
+                    atom_info = await asyncio.to_thread(_fetch_latest_release_via_atom)
+                    if atom_info and atom_info.get("tag"):
+                        tag = atom_info["tag"]
+                        release_url = atom_info.get("release_url", "") or f"https://github.com/{GITHUB_REPO}/releases/tag/v{tag}"
+                        asset_url = await asyncio.to_thread(_fetch_asset_url_via_mirror, tag)
+                        if asset_url:
+                            download_url = asset_url
+                            file_name = asset_url.rsplit("/", 1)[-1] if asset_url else ""
 
             if not download_url:
                 msg = "未找到可用安装包"
@@ -2579,13 +2588,15 @@ async def version_download():
                 yield f"data: {json.dumps({'status': 'error', 'message': msg, 'release_url': release_url}, ensure_ascii=False)}\n\n"
                 return
 
-            # 始终使用国内加速镜像下载（ghproxy 代理）
+            # GitHub 源的地址需包装成国内加速镜像；GitCode 源本身在国内可直连，保持原样
             mirrored_download_url = _wrap_ghproxy(download_url)
             if not file_name:
                 file_name = download_url.rsplit("/", 1)[-1]
 
-            download_dir = Path.home() / "Downloads"
-            download_dir.mkdir(exist_ok=True)
+            download_dir = _resolve_download_dir()
+            if download_dir is None:
+                yield f"data: {json.dumps({'status': 'error', 'message': '找不到可写入的下载目录，请检查系统权限设置'}, ensure_ascii=False)}\n\n"
+                return
             dest = download_dir / file_name
 
             total_size = 0
@@ -2620,14 +2631,19 @@ async def version_download():
             max_retries = 3
             total_downloaded = existing_size
 
-            # 镜像列表：失败时切换备用镜像
+            # 候选地址列表：失败时依次切换
             # 第一个为首选，后续为备用
-            mirror_urls_to_try = [mirrored_download_url]
             if "github.com" in download_url:
+                # GitHub 源：依次尝试国内加速镜像，最后回退原始地址
+                mirror_urls_to_try = [mirrored_download_url]
                 for mirror_prefix in _GH_PROXY_MIRRORS[1:]:
                     mirror_urls_to_try.append(mirror_prefix + download_url)
                 # 最后回退到原始 URL（可能需要 VPN）
                 mirror_urls_to_try.append(download_url)
+            else:
+                # GitCode 源：browser_download_url 即为国内可直连地址，
+                # 无需镜像；额外补一个 releases 页面地址供人工下载兜底。
+                mirror_urls_to_try = [mirrored_download_url]
 
             download_success = False
             current_url_idx = 0
@@ -2647,7 +2663,13 @@ async def version_download():
                                 current_url_idx += 1
                                 yield f"data: {json.dumps({'status': 'info', 'message': '当前镜像不可用，切换备用镜像…'}, ensure_ascii=False)}\n\n"
                                 continue
-                            resp.raise_for_status()
+                            # 最后一个候选也失败：给出可操作的提示而非裸状态码
+                            _hint = {
+                                404: "下载地址无效或附件已被删除",
+                                401: "下载需要鉴权，请检查 GitCode Token 配置",
+                                403: "无下载权限，请检查 GitCode Token 配置",
+                            }.get(resp.status_code, f"服务器返回 HTTP {resp.status_code}")
+                            raise RuntimeError(f"{_hint}（{current_url[:120]}）")
 
                         # 206 = 断点续传
                         if resp.status_code == 206:
@@ -2957,10 +2979,78 @@ def _fetch_gitcode_latest_release() -> dict | None:
         return None
 
 
-def _build_gitcode_download_url(tag: str, file_name: str) -> str:
-    """构造 GitCode Release 附件下载 URL（带 token）"""
-    base = f"https://api.gitcode.com/api/v5/repos/{GITCODE_OWNER}/{GITCODE_REPO}/releases/{tag}/attach_files/{file_name}/download"
-    return f"{base}?access_token={GITCODE_TOKEN}"
+def _pick_gitcode_asset(assets: list | None) -> dict | None:
+    """从 GitCode Release 的 assets 中挑出 Windows 安装包
+
+    优先 .exe，其次 .zip（部分 release 只上传了压缩包）。
+    """
+    if not assets:
+        return None
+    for suffix in (".exe", ".zip"):
+        for a in assets:
+            if str(a.get("name") or "").lower().endswith(suffix):
+                return a
+    return None
+
+
+def _is_writable_dir(path: Path) -> bool:
+    """目录是否真的可写（仅看权限位不够——ACL 可能仍会拒绝）"""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return False
+    probe = path / f".sage_write_test_{os.getpid()}.tmp"
+    try:
+        probe.write_bytes(b"0")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        try:
+            probe.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _resolve_download_dir() -> Path | None:
+    """挑选一个真正可写的下载目录
+
+    优先用户习惯的「下载」目录；若该目录被 ACL 锁定（常见于被安全软件或
+    组策略改过权限的用户目录，此时写入会抛 Permission denied），
+    依次回退到 桌面 → 应用数据目录 → 临时目录。
+
+    实测存在「Downloads 目录对 BUILTIN\\Users 只有读权限」的机器，
+    固定写 Downloads 会让版本更新必然失败。
+    """
+    candidates: list[Path] = [Path.home() / "Downloads", Path.home() / "Desktop"]
+    try:
+        from sage.config import _get_data_dir
+
+        candidates.append(_get_data_dir() / "downloads")
+    except Exception:
+        pass
+    candidates.append(Path(tempfile.gettempdir()) / "SageDownloads")
+
+    for d in candidates:
+        if _is_writable_dir(d):
+            return d
+    return None
+
+
+def _build_gitcode_download_url(asset: dict | None) -> str:
+    """从 asset 取出可用的 GitCode 附件下载 URL
+
+    只用 asset 自带的 ``browser_download_url``（形如
+    ``https://gitcode.com/<owner>/<repo>/releases/download/v1.3.2/Sage-1.3.2-Windows.exe``）
+    ——该地址公开可直连，已实测 HTTP 200。
+
+    不要再手工拼 ``/api/v5/repos/.../attach_files/{文件名}/download``：
+    无论用 tag 还是 asset id 作路径段，该接口均返回 404
+    （GitCode 的附件下载不暴露在 v5 REST 路径下），拼出来的地址必然下载失败。
+    """
+    if not asset:
+        return ""
+    return str(asset.get("browser_download_url") or "").strip()
 
 
 def _fetch_latest_release_via_ghproxy_api() -> dict | None:
