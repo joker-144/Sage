@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from sage.config import get_config
-from sage.context.history import ChatHistory, Message
+from sage.context.history import ChatHistory, Message, MessageContent
 from sage.context.model_limits import get_compression_trigger
 from sage.context.tokenizer import count_tokens
 
@@ -42,8 +42,8 @@ class ContextManager:
         # rounds: 累计压缩轮数; saved_tokens: 累计节省 token; last_saved: 最近一次压缩节省量
         self.compression_stats = {"rounds": 0, "saved_tokens": 0, "last_saved": 0}
 
-    def add_user_message(self, content: str):
-        """添加用户输入"""
+    def add_user_message(self, content: "MessageContent"):
+        """添加用户输入（支持多模态 content parts）"""
         self.history.add_user(content)
 
     def add_assistant_message(self, content: str, tool_calls: Optional[list[dict]] = None):

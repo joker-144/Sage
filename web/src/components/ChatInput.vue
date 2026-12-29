@@ -11,6 +11,116 @@ const text = ref('')
 const textareaRef = ref(null)
 const focused = ref(false)
 
+// ── 图片附件（多模态输入）──
+const MAX_IMAGES = 5
+const MAX_EDGE = 1568          // 视觉模型推荐的图片长边上限
+const JPEG_QUALITY = 0.85
+const images = ref([])         // [{id, name, media_type, data(base64), preview(dataURL)}]
+const fileInputRef = ref(null)
+const dragActive = ref(false)
+const imageError = ref('')
+let imgSeq = 0
+
+// 图片压缩：长边缩到 MAX_EDGE 以内并转 JPEG，控制体积与视觉 token 成本
+async function compressImage(file) {
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image()
+    el.onload = () => resolve(el)
+    el.onerror = reject
+    el.src = dataUrl
+  })
+  const scale = Math.min(1, MAX_EDGE / Math.max(img.width, img.height))
+  const w = Math.max(1, Math.round(img.width * scale))
+  const h = Math.max(1, Math.round(img.height * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#fff'
+  ctx.fillRect(0, 0, w, h)   // PNG 透明底转 JPEG 时需垫白
+  ctx.drawImage(img, 0, 0, w, h)
+  const out = canvas.toDataURL('image/jpeg', JPEG_QUALITY)
+  const base64 = out.split(',')[1] || ''
+  return { media_type: 'image/jpeg', data: base64, preview: out, width: w, height: h }
+}
+
+async function addImageFiles(fileList) {
+  imageError.value = ''
+  const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith('image/'))
+  if (!files.length) {
+    if (fileList && fileList.length) imageError.value = '只支持图片文件'
+    return
+  }
+  for (const file of files) {
+    if (images.value.length >= MAX_IMAGES) {
+      imageError.value = `最多附 ${MAX_IMAGES} 张图片`
+      break
+    }
+    try {
+      const comp = await compressImage(file)
+      images.value.push({
+        id: ++imgSeq,
+        name: file.name || '粘贴的图片',
+        media_type: comp.media_type,
+        data: comp.data,
+        preview: comp.preview,
+      })
+    } catch (e) {
+      imageError.value = `图片处理失败: ${e.message || e}`
+    }
+  }
+}
+
+function onFileSelect(e) {
+  addImageFiles(e.target?.files)
+  if (fileInputRef.value) fileInputRef.value.value = ''
+}
+
+function onPaste(e) {
+  const items = e.clipboardData?.items || []
+  const files = []
+  for (const item of items) {
+    if (item.type && item.type.startsWith('image/')) {
+      const f = item.getAsFile()
+      if (f) files.push(f)
+    }
+  }
+  if (files.length) {
+    e.preventDefault()
+    addImageFiles(files)
+  }
+}
+
+function onDragOver(e) {
+  if (e.dataTransfer?.types?.includes('Files')) {
+    e.preventDefault()
+    dragActive.value = true
+  }
+}
+
+function onDragLeave(e) {
+  if (e.currentTarget === e.target) dragActive.value = false
+}
+
+function onDrop(e) {
+  if (e.dataTransfer?.files?.length) {
+    e.preventDefault()
+    dragActive.value = false
+    addImageFiles(e.dataTransfer.files)
+  }
+}
+
+function removeImage(id) {
+  images.value = images.value.filter(i => i.id !== id)
+  imageError.value = ''
+}
+
 // ── 模型选择器 ──
 const currentModel = ref('')
 const currentProvider = ref('deepseek')
@@ -126,9 +236,16 @@ function handleKeydown(e) {
 
 function submit() {
   const value = text.value.trim()
-  if (!value || props.disabled) return
-  emit('send', value)
+  if ((!value && !images.value.length) || props.disabled) return
+  // 附带图片时把压缩后的 base64 一并发出
+  emit('send', value, images.value.map(i => ({
+    media_type: i.media_type,
+    data: i.data,
+    preview: i.preview,
+  })))
   text.value = ''
+  images.value = []
+  imageError.value = ''
   nextTick(autoResize)
 }
 
@@ -189,7 +306,17 @@ function fmtTokens(n) {
 </script>
 
 <template>
-  <div class="input-area" :class="{ focused }">
+  <div class="input-area" :class="{ focused }"
+       @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+      <!-- 图片附件预览（放在输入框上方，独立于输入框的 flex 布局） -->
+      <div v-if="images.length" class="image-strip">
+        <div v-for="img in images" :key="img.id" class="image-thumb">
+          <img :src="img.preview" :alt="img.name" />
+          <button class="image-remove" @click="removeImage(img.id)" title="移除图片">×</button>
+        </div>
+      </div>
+      <div v-if="imageError" class="image-error">{{ imageError }}</div>
+
     <div class="input-shell">
       <div class="input-prefix">
         <span class="prefix-label">></span>
@@ -315,32 +442,44 @@ function fmtTokens(n) {
       <textarea
         ref="textareaRef" v-model="text" :disabled="disabled"
         placeholder="输入指令或描述需求… (Enter 发送 · Shift+Enter 换行 · Esc 退出)" rows="1"
-        @input="autoResize" @keydown="handleKeydown"
+        @input="autoResize" @keydown="handleKeydown" @paste="onPaste"
         @focus="focused = true" @blur="focused = false"
       ></textarea>
       <div class="input-actions">
+        <input ref="fileInputRef" type="file" accept="image/*" multiple class="image-file-input" @change="onFileSelect" />
+        <button class="attach-btn" :disabled="disabled || images.length >= MAX_IMAGES"
+                @click="fileInputRef && fileInputRef.click()" title="添加图片（也可直接粘贴或拖入）">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="8.5" cy="8.5" r="1.6" fill="currentColor"/>
+            <path d="M21 15l-5-5L5 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
         <span class="char-count" v-if="text">{{ text.length }}</span>
         <button v-if="disabled" class="stop-btn" @click="emit('stop')" title="停止生成 (Esc)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
             <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>
           </svg>
         </button>
-        <button v-else class="send-btn" :disabled="!text.trim()" @click="submit" title="发送 (Enter)">
+        <button v-else class="send-btn" :disabled="!text.trim() && !images.length" @click="submit" title="发送 (Enter)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
             <path d="M12 19V5M5 12l7-7 7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
       </div>
     </div>
+    <div v-if="dragActive" class="drop-overlay">
+      <div class="drop-inner">松开以添加图片</div>
+    </div>
     <div class="input-hint">
-      <span class="hint-left"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span>
+      <span class="hint-left"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行 · <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴图片</span>
       <span class="hint-right">可随时切换模型</span>
     </div>
   </div>
 </template>
 
 <style scoped>
-.input-area { padding: 6px 0; }
+.input-area { padding: 6px 0; position: relative; }
 
 .input-shell {
   position: relative;
@@ -591,6 +730,61 @@ textarea:disabled { color: var(--text-muted); }
 
 .input-actions { display: flex; align-items: center; gap: 5px; padding-bottom: 3px; flex-shrink: 0; }
 .char-count { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-faint); }
+
+/* ── 图片附件（多模态）── */
+.image-file-input { display: none; }
+
+.attach-btn {
+  width: 28px; height: 28px; background: transparent;
+  border: 1px solid var(--border-subtle); border-radius: 7px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-muted); flex-shrink: 0; transition: all 0.16s var(--ease-spring);
+}
+.attach-btn:hover:not(:disabled) {
+  color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft);
+}
+.attach-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.image-strip {
+  display: flex; flex-wrap: wrap; gap: 7px;
+  padding: 0 2px 6px;
+}
+.image-thumb {
+  position: relative; width: 62px; height: 62px;
+  border-radius: 7px; overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+.image-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.image-remove {
+  position: absolute; top: 2px; right: 2px;
+  width: 17px; height: 17px; border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62); color: #fff;
+  border: none; cursor: pointer; font-size: 13px; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  opacity: 0; transition: opacity 0.15s;
+}
+.image-thumb:hover .image-remove { opacity: 1; }
+.image-remove:hover { background: var(--error, #ef4444); }
+
+.image-error {
+  font-size: 11px; color: var(--error, #ef4444);
+  padding: 2px 2px 0;
+}
+
+.drop-overlay {
+  position: absolute; inset: 0;
+  background: var(--accent-soft, rgba(37, 99, 235, 0.06));
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  pointer-events: none; z-index: 20;
+}
+.drop-inner {
+  font-size: 13px; font-weight: 600; color: var(--accent);
+  background: var(--bg-primary);
+  padding: 7px 15px; border-radius: 7px;
+}
 
 .send-btn {
   width: 30px; height: 30px; background: var(--accent);

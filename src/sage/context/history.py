@@ -10,22 +10,75 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from sage.context.tokenizer import count_tokens, count_messages_tokens
+
+# 多模态消息内容类型：str（纯文本）或 list[dict]（OpenAI 兼容的 content parts）
+#   [{"type": "text", "text": "..."},
+#    {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]
+MessageContent = Union[str, list[dict]]
+
+
+def content_text(content: MessageContent) -> str:
+    """从消息内容中提取纯文本部分
+
+    多模态 content 里可能混有 image_url 等非文本 part，
+    摘要压缩、落库、标题生成等只需要文本，用这个函数统一提取。
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+        elif part.get("type") == "image_url":
+            parts.append("[图片]")
+    return "\n".join(p for p in parts if p)
+
+
+def count_image_parts(content: MessageContent) -> int:
+    """统计消息内容里的图片数量"""
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+
+
+def extract_attachments(content: MessageContent) -> list[dict]:
+    """从多模态 content 中提取图片 part（用于落库与多轮恢复）
+
+    返回 OpenAI 兼容的 image_url part 列表：
+        [{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]
+    非多模态内容返回空列表。
+    """
+    if not isinstance(content, list):
+        return []
+    return [
+        p for p in content
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
 
 
 @dataclass
 class Message:
     """对话消息"""
     role: str  # "system" | "user" | "assistant" | "tool"
-    content: str = ""
+    # str = 纯文本；list[dict] = 多模态 content parts（OpenAI 兼容格式）
+    content: MessageContent = ""
     tool_calls: list[dict] = field(default_factory=list)
     tool_call_id: str = ""  # role="tool" 时关联的 tool_call id
     name: str = ""  # role="tool" 时工具名
 
     def to_openai_dict(self) -> dict[str, Any]:
-        """转为 OpenAI API 格式"""
+        """转为 OpenAI API 格式
+
+        content 原样透传：纯文本传 str，多模态传 list[dict]，
+        两种格式都是 OpenAI chat.completions 接受的标准形态。
+        """
         msg: dict[str, Any] = {"role": self.role, "content": self.content}
         if self.tool_calls:
             msg["tool_calls"] = self.tool_calls
@@ -34,6 +87,11 @@ class Message:
         if self.name:
             msg["name"] = self.name
         return msg
+
+    @property
+    def text(self) -> str:
+        """消息的纯文本部分（多模态时为拼接后的文本）"""
+        return content_text(self.content)
 
 
 class ChatHistory:
@@ -68,8 +126,8 @@ class ChatHistory:
         except Exception:
             self._cached_msg_tokens = None  # 计数异常 → 后续 token_count 走全量兜底
 
-    def add_user(self, content: str):
-        """添加用户消息"""
+    def add_user(self, content: MessageContent):
+        """添加用户消息（支持多模态 content）"""
         self.add(Message(role="user", content=content))
 
     def add_assistant(self, content: str, tool_calls: Optional[list[dict]] = None):
@@ -122,10 +180,12 @@ class ChatHistory:
         self._cached_msg_tokens = None
 
         # 构建摘要请求（滚动摘要：纳入上一次摘要，避免历史摘要被永久覆盖丢失）
+        # 注意用 m.text 而非 m.content —— 多模态消息的 content 是 list，
+        # 直接切片会把 base64 图片数据塞进摘要里
         history_text = "\n\n".join(
-            f"[{m.role}] {m.content[:500]}"
+            f"[{m.role}] {m.text[:500]}"
             for m in to_compress
-            if m.content
+            if m.text
         )
 
         summary_prompt = (

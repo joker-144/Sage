@@ -127,6 +127,9 @@ const tokenSummary = computed(() => {
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="4" stroke="currentColor" stroke-width="2"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <span>你</span>
       </div>
+      <div v-if="message.images && message.images.length" class="user-images">
+        <img v-for="(img, i) in message.images" :key="i" :src="img.preview" alt="附带的图片" />
+      </div>
       <div class="user-content">{{ message.content }}</div>
     </div>
 
@@ -192,6 +195,15 @@ const tokenSummary = computed(() => {
 }
 .user-content {
   font-size: 12.5px; color: var(--text-primary); line-height: 1.65;
+}
+.user-images {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  margin-bottom: 6px;
+}
+.user-images img {
+  max-width: 190px; max-height: 150px;
+  border-radius: 8px; border: 1px solid var(--border);
+  display: block; object-fit: cover; cursor: zoom-in;
 }
 
 .assistant-block { width: 100%; }

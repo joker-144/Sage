@@ -35,6 +35,7 @@ from sage.agents.reflection import ReflectionContext, create_reflection_engine
 from sage.config import get_config
 from sage.context.manager import ContextManager
 from sage.context.model_limits import COMPRESSION_TRIGGER_RATIO, get_context_window
+from sage.context.history import MessageContent, content_text, extract_attachments
 from sage.core.observability import get_observability
 from sage.core.resilience import (
     CircuitBreaker,
@@ -346,13 +347,14 @@ class AgentLoop:
         except Exception as e:
             logger.warning("持久化上下文压缩统计失败: %s", e)
 
-    async def run(self, user_input: str) -> AsyncIterator[LoopEvent]:
+    async def run(self, user_input: "MessageContent") -> AsyncIterator[LoopEvent]:
         """运行 Agent 循环，流式输出事件 (v0.5.0 增强)
 
         增强: LLM 调用失败自动重试、工具执行后反思、可观测性统计
 
         Args:
-            user_input: 用户输入
+            user_input: 用户输入。str = 纯文本；list[dict] = 多模态 content parts
+                （OpenAI 兼容格式，含 image_url 时模型可直接看图）
 
         Yields:
             LoopEvent: 工具调用、工具结果、文本回复等事件
@@ -1209,7 +1211,7 @@ class AgentLoop:
     def _persist_message(
         self,
         role: str,
-        content: str,
+        content: "MessageContent",
         tool_calls: list[dict] = None,
         tool_call_id: str = "",
         tool_name: str = "",
@@ -1219,6 +1221,8 @@ class AgentLoop:
         """持久化消息到 SQLite（失败不影响主流程）
 
         Args:
+            content: 消息内容。多模态 content（list[dict]）只落库文本部分，
+                图片以 [图片] 占位，避免把 base64 塞进数据库
             reasoning: 模型思考内容（reasoning_content），完整持久化 agent 回复
             tokens: 该消息对应的 token 用量（prompt+completion 总和）
         """
@@ -1227,19 +1231,26 @@ class AgentLoop:
         try:
             store = get_store()
             tool_args = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else ""
+            text_content = content_text(content)
+            # 多模态消息：图片单独存 attachments 列，文本存 content
+            attachments = ""
+            img_parts = extract_attachments(content)
+            if img_parts:
+                attachments = json.dumps(img_parts, ensure_ascii=False)
             store.add_message(
                 conversation_id=self.conversation_id,
                 role=role,
-                content=content,
+                content=text_content,
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
                 tool_args=tool_args,
                 tokens=tokens,
                 reasoning=reasoning,
+                attachments=attachments,
             )
             # 用首条用户消息自动设置对话标题
             if role == "user":
-                store.update_conversation_title(self.conversation_id, content)
+                store.update_conversation_title(self.conversation_id, text_content)
         except Exception as e:
             logger.warning("持久化消息失败 (role=%s): %s", role, e)
 
@@ -1295,7 +1306,25 @@ class AgentLoop:
                 tool_call_id = msg.get("tool_call_id")
 
                 if role == "user":
-                    self.context.add_user_message(content)
+                    # 多模态消息：把落库的 attachments（图片 part）重新挂回，
+                    # 否则用户上一轮发过的图在这一轮就"失明"了
+                    attachments_raw = msg.get("attachments") or ""
+                    img_parts: list[dict] = []
+                    if attachments_raw:
+                        try:
+                            parsed = json.loads(attachments_raw)
+                            if isinstance(parsed, list):
+                                img_parts = [p for p in parsed if isinstance(p, dict)]
+                        except Exception:
+                            img_parts = []
+                    if img_parts:
+                        parts: list[dict] = []
+                        if content and "[图片]" not in content:
+                            parts.append({"type": "text", "text": content})
+                        parts.extend(img_parts)
+                        self.context.add_user_message(parts)
+                    else:
+                        self.context.add_user_message(content)
                 elif role == "assistant":
                     tool_calls = []
                     if tool_args_raw:

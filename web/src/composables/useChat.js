@@ -90,7 +90,19 @@ export function useChat() {
       for (const msg of (data.messages || [])) {
         if (msg.role === 'user') {
           buildingAssistant = null
-          loaded.push({ role: 'user', content: msg.content, tools: [] })
+          // 多模态消息：把落库的 attachments（图片）还原成气泡里的缩略图
+          let imgs = []
+          if (msg.attachments) {
+            try {
+              const parsed = JSON.parse(msg.attachments)
+              if (Array.isArray(parsed)) {
+                imgs = parsed
+                  .filter(p => p && p.type === 'image_url' && p.image_url && p.image_url.url)
+                  .map(p => ({ preview: p.image_url.url }))
+              }
+            } catch { /* 忽略解析失败 */ }
+          }
+          loaded.push({ role: 'user', content: msg.content, images: imgs, tools: [] })
         } else if (msg.role === 'assistant') {
           // 检查 tool_args 中是否包含 tool_calls（OpenAI 格式）
           const toolCallsFromArgs = safeParseJson(msg.tool_args)
@@ -301,23 +313,25 @@ export function useChat() {
     }
   }
 
-  async function sendMessage(text) {
-    if (!text.trim() || isProcessing.value) return
+  async function sendMessage(text, images = []) {
+    if ((!text || !text.trim()) && !images.length) return
+    if (isProcessing.value) return
 
-    // 添加用户消息
+    // 添加用户消息（带图片时保留预览 dataURL 用于气泡内展示）
     messages.value.push({
       role: 'user',
-      content: text,
+      content: text || '',
+      images: images.map(i => ({ preview: i.preview })),
       tools: [],
     })
     scrollToBottom()
 
-    await _runAssistantTurn(text, {})
+    await _runAssistantTurn(text || '', {}, images)
   }
 
   // 执行一次"助手回合"：新建 assistant 容器 → 流式请求 → 收尾复位。
   // sendMessage（用户新输入）与 P2-2 意图确认/纠正（复用已发送消息、不重复推 user 气泡）共用。
-  async function _runAssistantTurn(message, opts) {
+  async function _runAssistantTurn(message, opts, images = []) {
     if (isProcessing.value) return
 
     isProcessing.value = true
@@ -334,7 +348,7 @@ export function useChat() {
     scrollToBottom()
 
     try {
-      await streamChat(message, opts)
+      await streamChat(message, { ...opts, images })
     } catch (err) {
       // 切换对话时 currentAssistant 可能已被重置为 null，需做 null 检查
       if (currentAssistant) {
@@ -431,6 +445,13 @@ export function useChat() {
       const body = { message }
       if (conversationId.value) {
         body.conversation_id = conversationId.value
+      }
+      // 多模态图片：只传媒体类型与 base64 数据（preview 仅用于本地展示）
+      if (opts.images && opts.images.length) {
+        body.images = opts.images.map(i => ({
+          media_type: i.media_type,
+          data: i.data,
+        }))
       }
       if (settings) {
         body.settings = settings

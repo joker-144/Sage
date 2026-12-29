@@ -235,6 +235,8 @@ class MemoryStore:
         self._migrate_embedding_dim()
         # 迁移：为旧数据库的 messages 表补充 reasoning 列（持久化模型思考内容）
         self._migrate_messages_reasoning()
+        # 迁移：为旧数据库的 messages 表补充 attachments 列（多模态图片）
+        self._migrate_messages_attachments()
         # 迁移：为旧数据库的 conversations 表补充上下文压缩统计列
         self._migrate_conversations_context_stats()
 
@@ -323,6 +325,22 @@ class MemoryStore:
         except Exception:
             pass
 
+    def _migrate_messages_attachments(self):
+        """为旧数据库的 messages 表补充 attachments 列
+
+        v1.3.4 新增：多模态输入的图片数据（base64 JSON）。
+        历史对话恢复时据此把图片重新挂回上下文，
+        否则用户发过的图在下一轮就"失明"了。
+        旧数据库无此列，通过 ALTER TABLE 自动补列，保证平滑升级。
+        """
+        try:
+            cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "attachments" not in cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT")
+                self._conn.commit()
+        except Exception:
+            pass
+
     def _migrate_conversations_context_stats(self):
         """为旧数据库的 conversations 表补充上下文压缩统计列
 
@@ -382,22 +400,26 @@ class MemoryStore:
         tool_args: str = "",
         tokens: int = 0,
         reasoning: str = "",
+        attachments: str = "",
     ) -> int:
         """添加消息，返回消息 id
 
         Args:
             reasoning: 模型思考内容（reasoning_content，推理模型才有），
                        仅 role='assistant' 时有意义，用于完整持久化 agent 回复。
+            attachments: 多模态图片数据（base64 JSON 数组字符串），
+                       仅 role='user' 且用户附带图片时有值，用于多轮恢复时重新挂载图片。
         """
         # 防御：禁止空 conversation_id，避免产生关联不到对话的孤儿消息
         if not conversation_id or not conversation_id.strip():
             raise ValueError("conversation_id 不能为空")
         cur = self._conn.execute(
             """INSERT INTO messages
-               (conversation_id, role, content, tool_call_id, tool_name, tool_args, tokens, reasoning)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (conversation_id, role, content, tool_call_id, tool_name, tool_args, tokens, reasoning, attachments)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (conversation_id, role, content, tool_call_id or None,
-             tool_name or None, tool_args or None, tokens, reasoning or None),
+             tool_name or None, tool_args or None, tokens, reasoning or None,
+             attachments or None),
         )
         # 同步更新对话的 updated_at，让侧栏按最近活跃度排序
         self._conn.execute(

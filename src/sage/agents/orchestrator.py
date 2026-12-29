@@ -43,6 +43,7 @@ from sage.agent.loop import AgentLoop, LoopEvent
 from sage.citation_verify import verify_references
 from sage.config import get_config
 from sage.agents.loader import get_agent_loader
+from sage.context.history import MessageContent
 from sage.llm.client import LLMClient
 from sage.paper_project import PaperProject, DEFAULT_OUTLINE, estimate_paper_cost, get_outline_for_type
 from sage.paper_quality import run_quality_checks
@@ -156,6 +157,14 @@ class AgentOrchestrator:
         # P2-1：本次对话（单次 collaborate）跨所有 worker + 编排器自身 LLM 调用累计的
         # token 用量，由 _map_event / 静默 worker / _llm_call 汇入，supervisor done 统一上报
         self._turn_tokens = {"prompt": 0, "completion": 0, "total": 0}
+        # 本轮待分发的用户图片（只发给第一个用到的 agent/worker，避免重复付视觉成本）
+        self._pending_images: list[dict] = []
+
+    def _take_pending_images(self) -> list[dict]:
+        """取出并清空待分发的图片（同一张图只交给一个 agent）"""
+        images = self._pending_images
+        self._pending_images = []
+        return images
 
     def _configure_worker(self, worker: AgentLoop) -> AgentLoop:
         """统一配置 worker：恢复对话历史 + 应用池模式检索路由"""
@@ -205,6 +214,9 @@ class AgentOrchestrator:
                 system_prompt=prompt,
                 writing_mode=True,
                 persist=False,
+                # 必须传 conversation_id：restore_history_from_db 靠它查历史，
+                # 不传的话 worker 会拿到随机 UUID，多轮上下文（含图片）全部丢失
+                conversation_id=self.conversation_id,
                 # Token 用量独立统计：worker 不写对话历史，但消耗必须计入仪表盘
                 persist_token_usage=True,
                 # 工具按需授权：初始只给 request_tools，确有必要才申请工具组
@@ -224,6 +236,8 @@ class AgentOrchestrator:
                 workspace=self.workspace,
                 writing_mode=True,
                 persist=False,
+                # 必须传 conversation_id：restore_history_from_db 靠它查历史
+                conversation_id=self.conversation_id,
                 # Token 用量独立统计（与对话历史持久化解耦）
                 persist_token_usage=True,
                 # 工具按需授权
@@ -249,6 +263,7 @@ class AgentOrchestrator:
         force_complexity: Optional[str] = None,
         confirmed_intent: Optional[dict] = None,
         auto_confirm: bool = False,
+        images: Optional[list[dict]] = None,
     ) -> AsyncIterator[CollaborationEvent]:
         """写作模式入口 — 智能选择流程
 
@@ -265,9 +280,14 @@ class AgentOrchestrator:
             confirmed_intent: P2-2 阶段二 — 用户已确认的意图 {"complexity","role"}，
                         提供时跳过意图分析与确认闸门，直接按确认值从断点执行
             auto_confirm: P2-2 无确认 UI 的消费端（如 CLI）置 True，跳过闸门直接执行
+            images: 用户附带的图片 [{"media_type","data"(base64)}]。
+                    简单任务 → 直接挂到与用户对话的 Agent 消息上；
+                    复杂任务 → 只挂到第一个执行的 worker（避免每个 worker 都付一次视觉成本）
         """
         # P2-1：每次对话开始重置 token 累计器（orchestrator 实例按对话复用，避免跨对话累加）
         self._turn_tokens = {"prompt": 0, "completion": 0, "total": 0}
+        # 本轮图片待分发（只发给第一个用到的 agent/worker）
+        self._pending_images = list(images or [])
 
         # Step 1: 意图分析（用户已确认/显式指定路由时跳过，直接按确认值执行）
         _confirmed = confirmed_intent or {}
@@ -401,6 +421,8 @@ class AgentOrchestrator:
             # 简单任务统一注入当前草稿（撰写/修订类角色；P1-⑤ 泛化，替代原 debugger 特判）
             uses_draft = intent.role in ("coder", "debugger") and bool(self.project.read_draft().strip())
             prompt = _build_simple_prompt(intent.role, user_input, self.project)
+            # 用户附带的图片直接挂到与用户对话的 Agent 消息上（模型可直接看图）
+            prompt = _build_multimodal_content(prompt, self._take_pending_images())
             if uses_draft:
                 yield CollaborationEvent(
                     type="reflection",
@@ -1315,6 +1337,9 @@ class AgentOrchestrator:
                 dep_context=dep_context,
                 project=project,
             )
+            # 用户附带的图片只交给第一个执行的 worker（每个 worker 都挂一遍
+            # 会把视觉成本乘以 worker 数量，没有必要）
+            prompt = _build_multimodal_content(prompt, self._take_pending_images())
 
             role_label = _ROLE_LABELS.get(role_name, role_name)
             text_parts: list[str] = []
@@ -1714,6 +1739,40 @@ def _build_worker_prompt(
     if role_prompt:
         parts.append(role_prompt)
     return "\n\n".join(parts)
+
+
+def _build_multimodal_content(text: str, images: Optional[list[dict]] = None) -> MessageContent:
+    """构造 OpenAI 兼容的多模态 content
+
+    无图片时原样返回文本（零行为变化）；有图片时组装成 content parts：
+        [{"type": "text", "text": ...},
+         {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]
+
+    Args:
+        text: 文本部分
+        images: 图片列表，每项 {"media_type": "image/png", "data": "<base64>"}
+
+    Returns:
+        str（纯文本）或 list[dict]（多模态）
+    """
+    if not images:
+        return text
+    parts: list[dict] = [{"type": "text", "text": text if text.strip() else "（用户未附加文字说明）"}]
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        data = str(img.get("data") or "").strip()
+        if not data:
+            continue
+        media = str(img.get("media_type") or "image/png").strip()
+        parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{media};base64,{data}"},
+        })
+    if len(parts) == 1:
+        # 只有文本 part，退回纯文本，避免给模型无意义的数组结构
+        return text
+    return parts
 
 
 def _build_simple_prompt(role_name: str, user_input: str, project: Optional[PaperProject] = None) -> str:

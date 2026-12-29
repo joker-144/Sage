@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from sage import __version__
 from sage.config import get_config, reset_config
@@ -211,8 +211,48 @@ def _restore_agent_context(agent, conversation_id: str):
 
 # ── 请求/响应模型 ──
 
+# 多模态输入限制
+MAX_IMAGES_PER_MESSAGE = 5          # 单条消息最多附带的图片数
+_MAX_IMAGE_BASE64_CHARS = 7_000_000  # 单张图片 base64 上限（≈5MB 原始图）
+
+
+class ImageAttachment(BaseModel):
+    """用户附带的图片（多模态输入）
+
+    data 为**不含前缀**的 base64（前端负责压缩），media_type 为 MIME 类型。
+    """
+    media_type: str = Field("image/png", description="MIME 类型（image/png、image/jpeg、image/webp、image/gif）")
+    data: str = Field(..., description="base64 编码的图片数据（不含 data: 前缀）")
+
+    @field_validator("media_type")
+    @classmethod
+    def _check_media_type(cls, v: str) -> str:
+        allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
+        v = (v or "image/png").strip().lower()
+        if v not in allowed:
+            raise ValueError(f"不支持的图片类型: {v}（允许: {', '.join(sorted(allowed))}）")
+        return "image/jpeg" if v == "image/jpg" else v
+
+    @field_validator("data")
+    @classmethod
+    def _check_data(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("图片数据为空")
+        # base64 字符集校验 + 长度上限（5MB 原始图片 ≈ 6.7MB base64）
+        if len(v) > _MAX_IMAGE_BASE64_CHARS:
+            raise ValueError("单张图片过大（base64 超过 7MB），请压缩后再发送")
+        if not all(c.isalnum() or c in "+/=" for c in v):
+            raise ValueError("图片数据不是合法的 base64")
+        return v
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(..., description="用户消息", min_length=1)
+    message: str = Field("", description="用户消息（纯图片消息可为空）")
+    images: list[ImageAttachment] = Field(
+        default_factory=list,
+        description=f"附带的图片（多模态输入），最多 {MAX_IMAGES_PER_MESSAGE} 张",
+    )
     conversation_id: str | None = Field(None, description="对话 ID（首次对话不传，后续传入以保持上下文）")
     settings: dict | None = Field(None, description="前端设置覆盖（已弃用，配置从 .env 读取）")
     mode: str = Field("single", description="已废弃：统一链路自动做意图分析路由（简单任务单Agent，复杂任务多智能体），该字段被忽略")
@@ -221,6 +261,17 @@ class ChatRequest(BaseModel):
     force_complexity: str | None = Field(None, description="P2-2：强制指定任务复杂度（simple/complex），跳过意图分析")
     confirmed_intent: dict | None = Field(None, description="P2-2 阶段二：用户已确认的意图 {complexity, role}，跳过意图分析与确认闸门")
     intent_correction: dict | None = Field(None, description="P2-2：本次意图纠正记录 {original_input, orig:{complexity,role}, corrected:{complexity,role}, supplement}，用于生成用户画像")
+
+    @model_validator(mode="after")
+    def _check_payload(self):
+        """校验消息内容与图片数量"""
+        if not (self.message or "").strip() and not self.images:
+            raise ValueError("消息内容不能为空（至少提供文字或一张图片）")
+        if len(self.images) > MAX_IMAGES_PER_MESSAGE:
+            raise ValueError(
+                f"图片数量超出限制（最多 {MAX_IMAGES_PER_MESSAGE} 张，当前 {len(self.images)} 张）"
+            )
+        return self
 
 
 class HealthResponse(BaseModel):
@@ -466,7 +517,22 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
         store.create_conversation(conv_id)
         # P2-2：阶段二确认重跑（带 confirmed_intent）复用已持久化的原始消息，不重复写入 user 气泡
         if not req.confirmed_intent:
-            store.add_message(conversation_id=conv_id, role="user", content=req.message)
+            # 多模态消息：文本存 content，图片存 attachments（base64 JSON），
+            # 这样下一轮从数据库恢复历史时，模型仍能看到用户上一轮发过的图
+            _imgs = [img.model_dump() for img in (req.images or [])]
+            if _imgs:
+                from sage.agents.orchestrator import _build_multimodal_content
+                from sage.context.history import content_text, extract_attachments
+
+                _content = _build_multimodal_content(req.message, _imgs)
+                _text = content_text(_content)
+                _attachments = json.dumps(extract_attachments(_content), ensure_ascii=False)
+                store.add_message(
+                    conversation_id=conv_id, role="user",
+                    content=_text, attachments=_attachments,
+                )
+            else:
+                store.add_message(conversation_id=conv_id, role="user", content=req.message)
             store.update_conversation_title(conv_id, req.message)
     except Exception as e:
         logger.warning("持久化用户消息失败 (conversation_id=%s): %s", conv_id, e)
@@ -524,6 +590,7 @@ async def _collaborate_stream(req: ChatRequest, request: Request):
                 force_role=req.force_role,
                 force_complexity=req.force_complexity,
                 confirmed_intent=req.confirmed_intent,
+                images=[img.model_dump() for img in (req.images or [])],
             ):
                 if event.type == "task_created":
                     yield ("event", f"event: collaborate\ndata: {json.dumps({'phase': 'plan', 'role': event.role, 'content': event.content}, ensure_ascii=False)}\n\n")
