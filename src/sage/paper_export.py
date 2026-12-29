@@ -222,6 +222,9 @@ def to_docx(draft: str, out_path) -> Path:
 
     表格生成原生 Word 表格（表头加粗），图片在文件存在时内嵌、
     不存在时插入占位段落。
+
+    排版与页面「完整版论文」保持一致（宋体正文、首行缩进 2 字符、两端对齐、
+    标题黑体分级、【数据】占位符橙色高亮），详见 paper_docx_style。
     """
     try:
         from docx import Document
@@ -229,12 +232,30 @@ def to_docx(draft: str, out_path) -> Path:
         raise RuntimeError(
             "Word 导出需要 python-docx，请安装: pip install 'sage-paper[paper]'"
         ) from e
+    from sage.paper_docx_style import (
+        add_formatted_runs,
+        setup_document_styles,
+        setup_page,
+        style_heading,
+        style_paragraph,
+        style_table,
+    )
+
     doc = Document()
+    setup_page(doc)
+    setup_document_styles(doc)
+    in_references = False
     for kind, payload in _iter_blocks(draft):
         if kind in ("h1", "h2", "h3", "h4"):
-            doc.add_heading(str(payload), level=int(kind[1]))
+            level = int(kind[1])
+            in_references = str(payload).strip() in ("参考文献", "References")
+            heading = doc.add_heading("", level=level)
+            add_formatted_runs(heading, str(payload), size_pt=None)
+            style_heading(heading, level)
         elif kind == "bullet":
-            doc.add_paragraph(_inline_docx(str(payload)), style="List Bullet")
+            para = doc.add_paragraph(style="List Bullet")
+            add_formatted_runs(para, str(payload))
+            style_paragraph(para, indent_chars=0)
         elif kind == "table":
             tbl = payload
             headers, rows = tbl["headers"], tbl["rows"]
@@ -242,15 +263,19 @@ def to_docx(draft: str, out_path) -> Path:
             table.style = "Table Grid"
             for j, h in enumerate(headers):
                 cell = table.rows[0].cells[j]
-                cell.text = _inline_docx(h)
-                for run in cell.paragraphs[0].runs:
-                    run.font.bold = True
+                cell.text = ""
+                add_formatted_runs(cell.paragraphs[0], h, bold=True)
             for r, row in enumerate(rows, start=1):
                 cells = list(row) + [""] * (len(headers) - len(row))
                 for j in range(len(headers)):
-                    table.rows[r].cells[j].text = _inline_docx(cells[j])
+                    cell = table.rows[r].cells[j]
+                    cell.text = ""
+                    add_formatted_runs(cell.paragraphs[0], cells[j])
+            style_table(table)
             if tbl["caption"]:
-                doc.add_paragraph(_inline_docx(tbl["caption"]))
+                cap = doc.add_paragraph()
+                add_formatted_runs(cap, tbl["caption"])
+                style_paragraph(cap, indent_chars=0)
         elif kind == "image":
             img = payload
             img_path = Path(img["path"])
@@ -262,11 +287,18 @@ def to_docx(draft: str, out_path) -> Path:
                 except Exception:
                     embedded = False
             if embedded and img["alt"]:
-                doc.add_paragraph(_inline_docx(img["alt"]))
+                cap = doc.add_paragraph()
+                add_formatted_runs(cap, img["alt"])
+                style_paragraph(cap, indent_chars=0)
             elif not embedded:
-                doc.add_paragraph(f"[图: {img['alt'] or '未命名'} ({img['path']})]")
+                para = doc.add_paragraph()
+                add_formatted_runs(para, f"[图: {img['alt'] or '未命名'} ({img['path']})]")
+                style_paragraph(para, indent_chars=0)
         else:
-            doc.add_paragraph(_inline_docx(str(payload)))
+            para = doc.add_paragraph()
+            add_formatted_runs(para, str(payload))
+            # 参考文献条目用悬挂缩进，其余正文首行缩进 2 字符
+            style_paragraph(para, hanging=in_references)
     out = Path(out_path)
     doc.save(str(out))
     return out

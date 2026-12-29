@@ -492,7 +492,51 @@ class PaperProject:
         parents = self._assign_parents(deduped)
         for item in deduped:
             item["parent"] = parents.get(item["key"])
-        return deduped
+        return self._order_as_tree(deduped)
+
+    @staticmethod
+    def _order_as_tree(sections: list[dict]) -> list[dict]:
+        """把平铺章节列表重排为树序（父章节在前，子章节紧随其后）
+
+        outline 的原始顺序是「先列完所有章，再列所有节」，直接按它导出
+        会得到「章全在前、节全在末尾」的错乱结构，与页面「完整版论文」
+        的呈现不一致。
+
+        这里按 parent 关系重建层级顺序：
+          引言 → 1.1 → 1.2 → 1.3 → 1.4 → 相关工作 → 2.1 → …
+        同一父级下的兄弟保持原有相对顺序；无 parent 的作为顶层。
+        """
+        by_key = {s["key"]: s for s in sections if s.get("key")}
+        children: dict[str, list[dict]] = {}
+        child_keys: set[str] = set()
+        for s in sections:
+            p = s.get("parent")
+            if p and p in by_key and p != s["key"]:
+                children.setdefault(p, []).append(s)
+                child_keys.add(s["key"])
+
+        ordered: list[dict] = []
+        visited: set[str] = set()
+
+        def emit(node: dict):
+            key = node.get("key")
+            if key in visited:
+                return
+            visited.add(key)
+            ordered.append(node)
+            for child in children.get(key, []):
+                emit(child)
+
+        # 顶层：无 parent，或 parent 不在列表里，也不是任何节点的子级
+        for s in sections:
+            if s["key"] in child_keys:
+                continue
+            emit(s)
+        # 兜底：孤儿节点（parent 指向已消失的章节）也要输出，别丢内容
+        for s in sections:
+            if s["key"] not in visited:
+                emit(s)
+        return ordered
 
     def _dedupe_chapters(self, sections: list[dict]) -> list[dict]:
         """合并重复章节：竖排修复可能产生同名副本（如「讨论」与「第5章 讨论」）。
